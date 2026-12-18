@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -122,9 +123,17 @@ class ServerBenchTests(unittest.TestCase):
                 run = bench.Benchmark(bench.arguments())
                 title = "SHA-256 / 1 thread(s)"
                 run.test(title, lambda: {"MiB/s": 1234.5})
+                run.test("sysbench primes / 1 thread(s)", lambda: {"events/s": 98.76})
                 self.assertIn("\033[", terminal.getvalue())
                 self.assertIn("Running 2/2", terminal.getvalue())
-                self.assertIn("1,234.50 MiB/s  0.0% CV", terminal.getvalue())
+                # What the terminal shows once each line has overwritten the live progress line.
+                screen = [re.sub(r"\033\[[\d;]*[A-Za-z]", "", line.split("\r")[-1])
+                          for line in terminal.getvalue().rstrip("\n").split("\n")]
+                sha, primes = screen[-2:]
+                self.assertRegex(sha, r"^  SHA-256 +1 thread +1,234 MiB/s +\+/-0\.0%$")
+                self.assertRegex(primes, r"98\.8 events/s +\+/-0\.0%$")
+                self.assertEqual(sha.index("MiB/s"), primes.index("events/s"))
+                self.assertTrue(all(len(line) <= 80 for line in screen))
                 self.assertEqual(run.report["tests"][title]["samples"], [{"MiB/s": 1234.5}] * 2)
                 os.environ["NO_COLOR"] = "1"
                 self.assertFalse(bench.Benchmark(bench.arguments()).color)
@@ -154,6 +163,52 @@ class ServerBenchTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("checksum mismatch", result.stderr)
             self.assertEqual(list(Path(folder).iterdir()), [curl])
+
+    def test_network_cards(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pci = root / "sys/devices/pci0000:00/0000:00:03.0"
+            eth0 = pci / "virtio0/net/eth0"
+            wg0 = root / "sys/devices/virtual/net/wg0"
+            net = root / "sys/class/net"
+            for path in [eth0 / "queues/rx-0", eth0 / "queues/rx-1", eth0 / "queues/tx-0", eth0 / "queues/tx-1",
+                         root / "sys/bus/pci", root / "sys/bus/virtio/drivers/virtio_net", wg0,
+                         net / "lo", root / "proc/net", root / "usr/share/hwdata"]:
+                path.mkdir(parents=True)
+            (pci / "subsystem").symlink_to(root / "sys/bus/pci")
+            (pci / "virtio0/subsystem").symlink_to(root / "sys/bus/virtio")
+            (pci / "virtio0/driver").symlink_to(root / "sys/bus/virtio/drivers/virtio_net")
+            (eth0 / "device").symlink_to(pci / "virtio0")
+            for path, text in [(pci / "vendor", "0x1af4"), (pci / "device", "0x1000"), (eth0 / "operstate", "up"),
+                               (eth0 / "mtu", "1500"), (eth0 / "speed", "-1"), (wg0 / "mtu", "1420"),
+                               (net / "bonding_masters", "")]:
+                path.write_text(text + "\n")
+            (net / "eth0").symlink_to(eth0)
+            (net / "wg0").symlink_to(wg0)
+            (root / "proc/net/route").write_text(
+                "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+                "wg0\t0000080A\t00000000\t0001\t0\t0\t0\t00FFFFFF\n"
+                "eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\n")
+            (root / "usr/share/hwdata/pci.ids").write_text(
+                "# vendor, device and subsystem lines\n1000  Broadcom / LSI\n\t1000  53c810\n"
+                "1af4  Red Hat, Inc.\n\t0fff  Other device\n\t\t1af4 0001  Subsystem\n# note\n"
+                "\t1000  Virtio network device\n1b36  Red Hat, Inc.\n\t0001  QEMU PCI-PCI bridge\n")
+            with patch.object(bench, "driver_info", return_value={}):
+                nics = bench.interfaces(folder)
+            self.assertEqual(bench.pci_model(folder, "1af4", "0001"), "")
+        self.assertEqual(set(nics), {"eth0", "wg0"})
+        eth = nics["eth0"]
+        self.assertEqual([eth["driver"], eth["pci_id"], eth["model"]],
+                         ["virtio_net", "1af4:1000", "Red Hat, Inc. Virtio network device"])
+        self.assertEqual(bench.nic_summary("eth0", eth), ["eth0", "Red Hat, Inc. Virtio network device", "virtio_net",
+                                                         "MTU 1500", "2 queues", "default route"])
+        self.assertEqual([nics["wg0"]["virtual"], nics["wg0"]["default_route"]], [True, False])
+        card = dict(eth, speed_mbps="2500", duplex="half", state="down", firmware="14.32", rx_queues=8,
+                    tx_queues=4, default_route=False)
+        self.assertEqual(bench.nic_summary("eno1", card)[3:], ["firmware 14.32", "2.5 Gbit/s", "half duplex",
+                                                               "MTU 1500", "8 RX / 4 TX queues", "down"])
+        self.assertNotIn("Mbit/s", " ".join(bench.nic_summary("eth0", dict(eth, speed_mbps="4294967295"))))
+        self.assertEqual(bench.driver_info("sb-missing0"), {})
 
     def test_percentiles(self):
         delays = [i / 1e6 for i in range(100, 0, -1)]

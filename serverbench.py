@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter as clock
 
-VERSION = "1.3"
+VERSION = "1.4"
 MIB = 1024 ** 2
 SUITES = ("cpu", "memory", "scheduler", "disk", "sqlite", "network")
 # Runs, seconds per timed sample, disk MiB, automatic worker limit.
@@ -232,6 +232,81 @@ def limits():
     }
 
 
+def driver_info(name):
+    """Driver, driver version, firmware and bus address, as ethtool -i reports them."""
+    import fcntl
+
+    # struct ethtool_drvinfo: the ETHTOOL_GDRVINFO command (3), then 32-byte strings, 196 bytes in all.
+    info = ctypes.create_string_buffer(struct.pack("=I", 3), 196)
+    request = struct.pack("16sP", os.fsencode(name), ctypes.addressof(info)).ljust(64, b"\0")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            fcntl.ioctl(sock, 0x8946, request)  # SIOCETHTOOL
+    except OSError:
+        return {}
+    fields = struct.unpack_from("32s32s32s32s", info, 4)
+    return dict(zip(("driver", "driver_version", "firmware", "bus"),
+                    (field.split(b"\0")[0].decode(errors="replace") for field in fields)))
+
+
+def pci_model(root, vendor, device):
+    for ids in ("usr/share/misc/pci.ids", "usr/share/hwdata/pci.ids", "usr/share/pci.ids"):
+        match = re.search(rf"^{vendor}  (.+)\n(?:[\t#].*\n)*?\t{device}  (.+)", read(Path(root, ids)), re.M)
+        if match:
+            return " ".join(match.groups())
+    return ""
+
+
+def interfaces(root="/"):
+    """Network cards and other interfaces except loopback. Addresses stay out of the report."""
+    routes = set()
+    for line in read(Path(root, "proc/net/route")).splitlines()[1:]:
+        fields = line.split()
+        if len(fields) > 7 and fields[1] == fields[7] == "00000000":
+            routes.add(fields[0])
+    for line in read(Path(root, "proc/net/ipv6_route")).splitlines():
+        fields = line.split()
+        if len(fields) == 10 and fields[0] == "0" * 32 and fields[1] == "00" and fields[9] != "lo":
+            routes.add(fields[9])
+    result = {}
+    for path in sorted(Path(root, "sys/class/net").glob("*")):
+        if path.name == "lo" or not path.is_dir():
+            continue
+        nic = {"state": read(path / "operstate"), "mtu": read(path / "mtu"), "speed_mbps": read(path / "speed"),
+               "duplex": read(path / "duplex"), "virtual": not (path / "device").exists(),
+               "default_route": path.name in routes, "model": "", "pci_id": "", "driver": "",
+               "driver_version": "", "firmware": "", "bus": "",
+               "rx_queues": len(list(path.glob("queues/rx-*"))), "tx_queues": len(list(path.glob("queues/tx-*")))}
+        nic.update(driver_info(path.name))
+        if not nic["virtual"]:
+            device = (path / "device").resolve()
+            if not nic["driver"] and (device / "driver").exists():
+                nic["driver"] = (device / "driver").resolve().name
+            # A virtio interface hangs off a virtio device whose parent is the PCI function.
+            node = next((n for n in (device, device.parent) if (n / "subsystem").resolve().name == "pci"), None)
+            ids = [read(node / key)[2:] for key in ("vendor", "device")] if node else []
+            if ids and all(re.fullmatch("[0-9a-f]{4}", x) for x in ids):
+                nic["pci_id"] = ":".join(ids)
+                nic["model"] = pci_model(root, *ids)
+        result[path.name] = nic
+    return result
+
+
+def nic_summary(name, nic):
+    # Unknown speeds read as -1, or as 4294967295 on older kernels.
+    speed = int(nic["speed_mbps"]) if nic["speed_mbps"].isdigit() and int(nic["speed_mbps"]) < 2 ** 31 else 0
+    rx, tx = nic["rx_queues"], nic["tx_queues"]
+    details = [
+        name, nic["model"] or nic["pci_id"], nic["driver"],
+        "" if nic["firmware"] in ("", "N/A") else "firmware " + nic["firmware"],
+        f"{speed / 1000:g} Gbit/s" if speed >= 1000 else f"{speed} Mbit/s" if speed else "",
+        "half duplex" if nic["duplex"] == "half" else "", "MTU " + nic["mtu"] if nic["mtu"] else "",
+        "" if not rx else count(rx, "queue") if rx == tx else f"{rx} RX / {tx} TX queues",
+        "" if nic["state"] == "up" else nic["state"], "default route" if nic["default_route"] else "",
+    ]
+    return [x for x in details if x]
+
+
 def inventory():
     release = dict(line.split("=", 1) for line in read("/etc/os-release").splitlines() if "=" in line)
     info = {}
@@ -266,11 +341,6 @@ def inventory():
             disks[path.name] = {"size_gib": round(int(sectors) / 2 ** 21, 2),
                                 "model": read(path / "device/model"),
                                 "rotational": read(path / "queue/rotational")}
-    interfaces = {}
-    for path in sorted(Path("/sys/class/net").glob("*")):
-        if path.name != "lo":
-            interfaces[path.name] = {"state": read(path / "operstate"), "mtu": read(path / "mtu"),
-                                     "speed_mbps": read(path / "speed")}
     return {
         "os": release.get("PRETTY_NAME", "Linux").strip('"'), "kernel": platform.release(),
         "arch": platform.machine(), "python": platform.python_version(), "zlib": zlib.ZLIB_RUNTIME_VERSION,
@@ -283,7 +353,7 @@ def inventory():
         "governor": read(cpu / "cpu0/cpufreq/scaling_governor"), "hypervisor_flag": "hypervisor" in flags,
         "cpu_features": sorted(set(flags) & {"aes", "sha_ni", "sha2", "avx", "avx2", "avx512f", "asimd", "sve"}),
         "system_model": read("/sys/class/dmi/id/product_name"), "page_bytes": os.sysconf("SC_PAGE_SIZE"),
-        "devices": disks, "interfaces": interfaces, **limits(),
+        "devices": disks, "interfaces": interfaces(), **limits(),
     }
 
 
@@ -941,7 +1011,7 @@ def internet(bench):
     complete = []
     for city, code in LOCATIONS.items():
         host = f"{code}.speedtest.clouvider.net"
-        bench.info("Testing", f"{city}  /  {host}")
+        bench.status(f"Testing {city}   {host}")
         try:
             row = internet_site(host, down, upload)
         except (OSError, ValueError, http.client.HTTPException) as exc:
@@ -950,13 +1020,14 @@ def internet(bench):
             continue
         sites[city] = {"host": host, **row}
         complete.append(row)
-        bench.pair(city, f"Down {row['download_mbps']:.2f}  /  Up {row['upload_mbps']:.2f} Mbit/s")
-        loss = "loss N/A" if row["loss_pct"] is None else f"loss {row['loss_pct']:.1f}%"
-        bench.info(row["method"], bench.sep.join([f"ping {row['ping_ms']:.2f} ms",
-                                                f"jitter {row['jitter_ms']:.2f} ms", loss]))
+        arrows = ("↓ ", "  ↑ ") if bench.unicode else ("down ", "  up ")
+        figures = [(arrows[0], "2"), (number(row["download_mbps"]).rjust(5), "1"),
+                   (arrows[1], "2"), (number(row["upload_mbps"]).rjust(5), "1"), (" Mbit/s", "2")]
+        extras = [f"{row['method']} ping {number(row['ping_ms'])} ms", f"jitter {number(row['jitter_ms'])} ms",
+                  "loss N/A" if row["loss_pct"] is None else f"loss {row['loss_pct']:g}%"]
         if "path_mtu" in row:
-            bench.info("TCP", bench.sep.join([f"path MTU {row['path_mtu']} B",
-                                              count(row["tcp_retransmits"], "retransmit")]))
+            extras += [f"path MTU {row['path_mtu']}", count(row["tcp_retransmits"], "retransmit")]
+        bench.row(city, host, figures, extras)
     if any(row["method"] == "HTTPS" for row in complete):
         bench.note("Insufficient ICMP replies on some paths. HTTPS measures application latency. Unknown loss is excluded.")
     if len(complete) < 2:
@@ -969,21 +1040,25 @@ def internet(bench):
 
 
 def count(n, label):
-    if isinstance(n, float) and n.is_integer():
-        n = int(n)
+    n = round(n)  # The median of an even number of runs can fall between two counts.
     return f"{n:,} {label}" + ("" if n == 1 else "s")
 
 
+def number(value):
+    """Whole numbers from 100 up, otherwise three significant digits."""
+    places = 0 if isinstance(value, int) or abs(value) >= 100 else 1 if abs(value) >= 10 else 2
+    return f"{value:,.{places}f}"
+
+
 def metric(key, value):
-    number = f"{value:,}" if isinstance(value, int) else f"{value:,.2f}"
     if key == "seconds":
-        return f"{value * 1000:,.2f} ms" if value < 1 else f"{number} s"
+        return number(value * 1000) + " ms" if value < 1 else number(value) + " s"
     if key == "loss %":
-        return f"loss {number}%"
+        return f"loss {number(value)}%"
     if key in ("operations", "round trips", "wakeups", "retransmits"):
         return count(value, "op" if key == "operations" else key[:-1])
     name, _, unit = key.rpartition(" ")
-    return f"{name} {number} {unit}".strip()
+    return f"{name} {number(value)} {unit}".strip()
 
 
 class Benchmark:
@@ -1007,10 +1082,11 @@ class Benchmark:
         }
 
     def paint(self, text, style):
-        return f"\033[{style}m{text}\033[0m" if self.color and style else text
+        return f"\033[{style}m{text}\033[0m" if self.color and style and text else text
 
     def show(self, message=""):
-        print("  " + message if message else "", file=self.stream, flush=True)
+        # In interactive terminals, each line replaces the live progress line.
+        print(("\r\033[K" if self.color else "") + ("  " + message if message else ""), file=self.stream, flush=True)
 
     def rule(self, label=""):
         prefix = label + "  " if label else ""
@@ -1035,61 +1111,84 @@ class Benchmark:
         for i, line in enumerate(self.wrap(text, self.width - 11)):
             self.show(self.paint(f"{label if i == 0 else '':<11}", style) + line)
 
-    def pair(self, left, right, left_style="", right_style="1;32"):
-        gap = self.width - len(left) - len(right)
+    def pair(self, left, right, left_style="", right_style="1"):
+        """Left text and right-aligned text, which may be a list of (text, style) parts."""
+        parts = [(right, right_style)] if isinstance(right, str) else right
+        text = "".join(part for part, _ in parts)
+        styled = "".join(self.paint(part, style) for part, style in parts)
+        gap = self.width - len(left) - len(text)
         if gap >= 2:
-            self.show(self.paint(left, left_style) + " " * gap + self.paint(right, right_style))
+            self.show(self.paint(left, left_style) + " " * gap + styled)
+            return
+        for line in self.wrap(left, self.width):
+            self.show(self.paint(line, left_style))
+        if len(text) <= self.width:
+            self.show(" " * (self.width - len(text)) + styled)
         else:
-            for line in self.wrap(left, self.width):
-                self.show(self.paint(line, left_style))
-            for line in self.wrap(right, self.width):
-                self.show(self.paint(line.rjust(self.width), right_style))
+            for line in self.wrap(text, self.width):
+                self.show(self.paint(line.rjust(self.width), parts[0][1]))
+
+    def status(self, text):
+        """Live progress line for interactive terminals. The next shown line replaces it."""
+        if self.color:
+            print("\r\033[K" + self.paint(("  " + text)[:self.width], "33"), end="", file=self.stream, flush=True)
 
     def note(self, message):
         self.report["notes"].append(message)
         self.info("Note", message, "33")
 
+    def row(self, name, detail, figures, extras):
+        """Name and detail on the left, figures on the right, secondary values dimmed below."""
+        width = sum(len(text) for text, _ in figures)
+        label = name
+        # Details share one column, or move below when the line is too narrow for them.
+        if len(name) < 26 and 28 + len(detail) + width <= self.width:
+            label = name.ljust(26) + detail
+        elif detail:
+            extras.insert(0, detail)
+        self.pair(label, figures)
+        if extras:
+            for line in self.wrap(self.sep.join(extras), self.width - 3):
+                self.show(self.paint("   " + line, "2"))
+
     def result(self, title, summary):
         key = next(iter(summary))
         name, _, detail = title.rpartition(" / ") if key == "read IOPS" else title.partition(" / ")
         detail = detail.replace(" / ", " · " if self.unicode else " / ")
-        values = {k: metric(k, s["median"]) for k, s in summary.items()}
-        if self.unicode:
-            values = {k: v.replace(" us", " µs") for k, v in values.items()}
-        primary = values.pop(key)
-        if "seconds" in values:
-            detail += " in " + values.pop("seconds")
-        if self.args.runs > 1:
-            primary += f"  {summary[key]['cv_pct']:.1f}% CV"
-        label = name
-        extras = list(values.values())
-        if detail:
-            room = self.width - len(detail) - len(primary) - 2
-            if room < len(name) + 2:
-                extras.insert(0, detail)
+        extras = []
+        for k, stats in summary.items():
+            if k == key:
+                continue
+            text = metric(k, stats["median"])
+            text = text.replace(" us", " µs") if self.unicode else text
+            head, _, rest = text.partition(" ")
+            if k == "seconds":
+                detail += " in " + text
+            elif extras and rest and not head[0].isdigit() and extras[-1].partition(" ")[0] == head:
+                extras[-1] += ", " + rest  # read 200 MiB/s, p99 1,282 µs
             else:
-                label = name.ljust(27 if room >= 27 else len(name) + 2) + detail
-        self.pair(label, primary)
-        if extras:
-            for line in self.wrap(self.sep.join(extras), self.width - 3):
-                self.show(self.paint("   " + line, "2"))
+                extras.append(text)
+        label, _, unit = key.rpartition(" ")
+        unit = "µs" if unit == "us" and self.unicode else unit
+        # Fixed-width unit and variation columns line up the numbers, unless the terminal is narrow.
+        figures = [(label + " " if label else "", "2"), (number(summary[key]["median"]), "1"),
+                   (" " + unit.ljust(9 if self.width >= 64 else 0), "2")]
+        if self.args.runs > 1:
+            cv = summary[key]["cv_pct"]
+            sign = "±" if self.unicode else "+/-"
+            figures.append((f"{sign}{cv:.1f}%".rjust(len(sign) + 6), "1;33" if cv >= 10 else "2"))
+        self.row(name, detail, figures, extras)
 
     def test(self, title, sample):
         results = []
         self.report["tests"][title] = {"samples": results}
         display = re.sub(r"(\d+) thread\(s\)", lambda m: count(int(m[1]), "thread"), title)
-        try:
-            for i in range(self.args.runs):
-                if self.color:
-                    step = f"  Running {i + 1}/{self.args.runs}   {display}"
-                    print("\r\033[K" + self.paint(step[:self.width], "33"), end="", file=self.stream, flush=True)
-                values = sample()
-                if not values or not all(math.isfinite(x) for x in values.values()):
-                    raise ValueError("invalid result")
-                results.append(values)
-        finally:
-            if self.color:
-                print("\r\033[K", end="", file=self.stream, flush=True)
+        for i in range(self.args.runs):
+            self.status(f"Running {i + 1}/{self.args.runs}   {display}")
+            values = sample()
+            if not values or not all(math.isfinite(x) for x in values.values()):
+                raise ValueError("invalid result")
+            results.append(values)
         summary = {}
         for key in dict.fromkeys(k for row in results for k in row):
             data = [run[key] for run in results if key in run]
@@ -1105,20 +1204,27 @@ class Benchmark:
         rating = self.report["rating"] = rate(self.inputs, is_vpn, "internet" in self.args.only)
         self.show()
         self.rule("VPN RATING" if is_vpn else "SERVER RATING")
+        size = max(0, min(self.width - 24, 40))
+
+        def bar(label, score, style=""):
+            # 75 is the reference level, and every 12.5 points doubles or halves performance.
+            color = "32" if score >= 75 else "33" if score >= 50 else "31"
+            filled = round(score * size / 100)
+            self.show(self.paint(f"{label:<11}", style) + self.paint(("█" if self.unicode else "#") * filled, color)
+                      + self.paint(("░" if self.unicode else "-") * (size - filled), "2")
+                      + self.paint(f"  {score:5.1f}", "1;" + color) + (" / 100" if style and self.width >= 24 else ""))
+
         for label, item in rating["categories"].items():
-            score = item["score"]
-            width = max(0, min(self.width - 30, 40))
-            filled = round(score * width / 100)
-            bar = ("█" if self.unicode else "#") * filled + ("░" if self.unicode else "-") * (width - filled)
-            self.pair(f"{label:<11}{bar}", f"{score:.1f} / 100", "", "1;36")
+            bar(label, item["score"])
         if rating["missing"]:
             self.info("Unrated", "Missing " + ", ".join(rating["missing"]), "33")
             if self.report.get("storage", {}).get("direct_requested") is False:
                 self.info("Disk", "Buffered results are excluded from the rating.")
         else:
-            label = "VPN rating" if is_vpn else "ServerBench rating"
-            self.pair(label if rating["internet"] else label + " (local)", f"{rating['overall']:.1f} / 100", "1")
-            self.info("Scale", "Compare matching profiles, locations and probe methods.")
+            self.show()
+            bar("Overall", rating["overall"], "1")
+            scope = "" if rating["internet"] else "Local tests only. "
+            self.info("Scale", scope + "Reference level is 75. Compare matching profiles, locations and probe methods.")
 
     def run(self):
         args = self.args
@@ -1140,24 +1246,29 @@ class Benchmark:
             features.append(info["cpu_mhz"] + " MHz")
         if features:
             self.info("Features", ", ".join(features))
+        quota = info["quota_cpus"] or "unknown/unlimited"
+        self.info("CPU", self.sep.join([count(info["affinity_cpus"], "CPU") + " allowed", f"quota {quota}"]))
+        limit = f"{info['memory_limit_mib']:,} MiB" if info["memory_limit_mib"] is not None else "unknown/unlimited"
+        self.info("Memory", self.sep.join([f"{info['ram_mib']:,} MiB host", f"{info['available_mib']:,} MiB available",
+                                          f"limit {limit}"]))
         host = [info["virtualization"], f"{info['swap_mib']:,} MiB swap"]
         if info["uptime_seconds"] is not None:
             hours, minutes = divmod(info["uptime_seconds"] // 60, 60)
             host.append(f"up {hours // 24}d {hours % 24}h {minutes}m")
         self.info("Host", self.sep.join(host))
         self.info("Load", "  ".join(f"{n:.2f}" for n in self.report["before"]["load_average"]) + "  (1 / 5 / 15 min)")
+        # Network cards, plus a virtual interface when it carries the default route.
+        for name, nic in sorted(info["interfaces"].items(), key=lambda item: not item[1]["default_route"]):
+            if nic["default_route"] or not nic["virtual"]:
+                self.info("NIC", self.sep.join(nic_summary(name, nic)))
         if info["tcp_congestion_control"]:
             self.info("TCP", info["tcp_congestion_control"] + " congestion control")
         if "internet" in args.only:
             budget = sum(TRANSFER_MIB[args.profile]) * len(LOCATIONS)
             self.info("Internet", f"{len(LOCATIONS)} public locations, {budget} MiB test payload total")
-        quota = info["quota_cpus"] or "unknown/unlimited"
-        self.info("CPU", self.sep.join([count(info["affinity_cpus"], "CPU") + " allowed", f"quota {quota}"]))
-        limit = f"{info['memory_limit_mib']:,} MiB" if info["memory_limit_mib"] is not None else "unknown/unlimited"
-        self.info("Memory", self.sep.join([f"{info['ram_mib']:,} MiB host", f"{info['available_mib']:,} MiB available",
-                                          f"limit {limit}"]))
         if args.runs > 1:
-            self.info("Results", "Medians across runs. CV shows variation in the main result.")
+            sign = "±" if self.unicode else "+/-"
+            self.info("Results", f"Medians of {args.runs} runs. {sign} shows run-to-run variation (CV).")
         if args.peer:
             peer = [args.peer, f"port {args.port}", count(args.streams, "TCP stream")]
             if args.ip_version:
@@ -1197,13 +1308,14 @@ class Benchmark:
             status = "Interrupted"
         if self.unicode:
             status = ("!  " if errors else "✓  ") + status
-        totals = self.sep.join([count(completed, "workload"), f"{self.report['elapsed_seconds']:.1f} s",
-                                count(len(errors), "error")])
+        minutes, seconds = divmod(round(self.report["elapsed_seconds"]), 60)
+        elapsed = f"{minutes}m {seconds:02}s" if minutes else f"{self.report['elapsed_seconds']:.1f} s"
+        totals = self.sep.join([count(completed, "workload"), elapsed, count(len(errors), "error")])
         self.pair(status, totals, "1;31" if errors else "1;32", "1")
         if "host_busy_pct" in activity:
-            self.info("Host CPU", self.sep.join([f"{activity['host_busy_pct']}% busy",
-                                                f"{activity['host_iowait_pct']}% I/O wait",
-                                                f"{activity['host_steal_pct']}% steal"]))
+            self.info("Host CPU", self.sep.join([f"{number(activity['host_busy_pct'])}% busy",
+                                                f"{number(activity['host_iowait_pct'])}% I/O wait",
+                                                f"{number(activity['host_steal_pct'])}% steal"]))
         if "nr_throttled" in activity:
             text = count(activity["nr_throttled"], "throttled period")
             if activity.get("throttled_usec") or activity.get("throttled_time"):
