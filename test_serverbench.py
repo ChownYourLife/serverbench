@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import serverbench as bench
 
@@ -19,6 +19,86 @@ def run_cli(*args):
 
 
 class ServerBenchTests(unittest.TestCase):
+    def test_internet_and_vpn_rating(self):
+        baseline = {k: v for _, refs in bench.RATING.values() for k, v in refs.items()}
+        baseline.update(download_mbps=100, upload_mbps=50, ping_ms=100, jitter_ms=5,
+                        chacha_mib_s=500, small_pps=400000, large_pps=350000, udp_p99_us=8)
+        for vpn, weight in [(False, 20), (True, 40)]:
+            result = bench.rate(baseline, vpn=vpn, internet=True)
+            self.assertEqual(result["overall"], 75)
+            self.assertEqual(result["categories"]["Internet"]["weight"], weight)
+            self.assertEqual(sum(row["weight"] for row in result["categories"].values()), 100)
+            self.assertEqual("Disk" in result["categories"], not vpn)
+            lossy = bench.rate(dict(baseline, loss_pct=10), vpn=vpn, internet=True)
+            self.assertEqual(lossy["overall"], 75 - 15 * weight / 100)
+        del baseline["download_mbps"]
+        self.assertIsNone(bench.rate(baseline, internet=True)["overall"])
+
+    def test_site_loss_and_fallback(self):
+        with patch.object(bench.http.client, "HTTPSConnection"), \
+                patch.object(bench, "ping_times", return_value=[10, 14] * 9), \
+                patch.object(bench, "https_transfer", side_effect=[2, 1]):
+            row = bench.internet_site("example.org", 2, bytes(bench.MIB))
+        self.assertEqual(row["loss_pct"], 10)
+        self.assertEqual(row["ping_ms"], 12)
+        self.assertEqual(row["jitter_ms"], 4)
+        self.assertEqual(row["download_mbps"], row["upload_mbps"])
+        with patch.object(bench.http.client, "HTTPSConnection"), \
+                patch.object(bench, "ping_times", return_value=[]), \
+                patch.object(bench, "https_transfer", return_value=.05):
+            fallback = bench.internet_site("example.org", 1, bytes(16))
+        self.assertEqual(fallback["method"], "HTTPS")
+        self.assertIsNone(fallback["loss_pct"])
+        self.assertEqual(fallback["ping_ms"], 50)
+
+    def test_ping_utility_when_socket_denied(self):
+        output = (b"icmp_seq=1 ttl=54 time=15.3 ms\nicmp_seq=1 ttl=54 time=16 ms (DUP!)\n"
+                  b"icmp_seq=4 ttl=54 time=20 ms\n20 packets transmitted, 2 received\n")
+        with patch.object(bench.socket, "socket", side_effect=PermissionError), \
+                patch.object(bench.shutil, "which", return_value="/usr/bin/ping"), \
+                patch.object(subprocess, "run", return_value=Mock(stdout=output)):
+            self.assertEqual(bench.ping_times("127.0.0.1"), [15.3, 20])
+
+    def test_vpn_profile_and_no_public_traffic(self):
+        with patch.object(sys, "argv", ["serverbench.py", "-s", "vpn"]):
+            self.assertEqual(bench.arguments().only, ["scheduler", "network", "vpn", "internet"])
+        with patch.object(sys, "argv", ["serverbench.py", "--profile", "vpn", "--no-internet"]):
+            self.assertEqual(bench.arguments().only, ["scheduler", "network", "vpn"])
+
+    def test_invalid_download(self):
+        conn = Mock()
+        response = Mock(status=200)
+        response.headers.get_content_type.return_value = "application/octet-stream"
+        response.read1.side_effect = [b"too short", b""]
+        conn.getresponse.return_value = bench.closing(response)
+        with self.assertRaisesRegex(ValueError, "expected"):
+            bench.https_transfer(conn, down=1)
+
+    def test_location_failure_and_minimum_coverage(self):
+        run = Mock(inputs={}, report={})
+        run.args.profile = "quick"
+        row = dict(download_mbps=10, upload_mbps=5, ping_ms=60, jitter_ms=3, loss_pct=5, method="ICMP")
+        other = dict(row, download_mbps=20, loss_pct=None, method="HTTPS")
+        with patch.object(bench, "internet_site", side_effect=[OSError("offline"), row, other]):
+            bench.internet(run)
+        self.assertEqual(run.inputs["download_mbps"], 15)
+        self.assertEqual(run.inputs["loss_pct"], 5)
+        self.assertEqual(len(run.report["internet"]["locations"]), 3)
+        with patch.object(bench, "internet_site", side_effect=OSError("offline")):
+            with self.assertRaises(RuntimeError):
+                bench.internet(run)
+
+    def test_sysbench_setup(self):
+        run = Mock()
+        with patch.object(os, "geteuid", return_value=1000), \
+                patch.object(bench.shutil, "which", side_effect=lambda name, path: "/usr/bin/" + name), \
+                patch.object(subprocess, "run", return_value=Mock(returncode=0)) as call:
+            bench.install_sysbench(run)
+        cmd = call.call_args.args[0]
+        self.assertEqual(cmd[:4], ["/usr/bin/sudo", "-n", "--", "/usr/bin/apt-get"])
+        self.assertEqual(cmd[-2:], ["install", "sysbench"])
+        self.assertEqual(call.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
     def test_rating_scale_and_missing_data(self):
         baseline = {k: v for _, refs in bench.RATING.values() for k, v in refs.items()}
         self.assertEqual(bench.rate(baseline)["overall"], 75)
@@ -58,7 +138,7 @@ class ServerBenchTests(unittest.TestCase):
             curl.chmod(0o700)
             env = dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"], TMPDIR=folder,
                        PAYLOAD=str(root / "serverbench.py"))
-            for args, profile in [([], "quick"), (["full"], "full")]:
+            for args, profile in [([], "quick"), (["full"], "full"), (["vpn"], "vpn")]:
                 result = subprocess.run(
                     ["bash", "-s", "--", *args, "--only", "scheduler", "--seconds", "1",
                      "--runs", "1", "--json", "-"],
@@ -97,7 +177,8 @@ class ServerBenchTests(unittest.TestCase):
 
     def test_invalid_args(self):
         for args in [("--runs", "0"), ("--size-mib", "1"), ("--only", "invalid"),
-                     ("--udp-mbps", "10"), ("--ip-version", "6"), ("--only", "cpu", "--peer", "example.org")]:
+                     ("--udp-mbps", "10"), ("--ip-version", "6"), ("--only", "cpu", "--peer", "example.org"),
+                     ("--no-internet", "--only", "internet")]:
             self.assertEqual(run_cli(*args).returncode, 2)
 
     def test_report_and_cleanup(self):

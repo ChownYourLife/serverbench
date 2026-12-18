@@ -9,11 +9,11 @@ main() {
 
     local profile=quick
     case ${1:-} in
-        quick|standard|full) profile=$1; shift ;;
+        quick|standard|full|vpn) profile=$1; shift ;;
     esac
 
-    local url='https://raw.githubusercontent.com/ChownYourLife/serverbench/631bafd4972cc2dfc6c1c2a7584314962491aee2/serverbench.py'
-    local digest='2ce53e75968d7163bf32bd6284fc872187a3e15dd8ff144e34a2de5361840513'
+    local url='https://raw.githubusercontent.com/ChownYourLife/serverbench/b3f2de829e7ac908575815a09c32988fba7b0e67/serverbench.py'
+    local digest='5d022b1b4737f557da4ad022ed3df5d99c186827c4ffacee4d7beddfd289c4d8'
     script=$(mktemp)
     trap 'rm -f -- "$script"' EXIT
     curl -qfsSL --proto '=https' --max-time 45 --retry 2 "$url" -o "$script"

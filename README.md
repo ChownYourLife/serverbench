@@ -1,45 +1,56 @@
 # ServerBench
 
-Benchmark CPU, memory, scheduling, disk, SQLite and networking on Linux. Get a [server rating out of 100](#server-rating) and a breakdown by category. No root privileges or pip packages required.
+Benchmark a Linux server or a VPN host and get a [rating out of 100](#server-rating). Both modes include public internet tests in Frankfurt, New York and Los Angeles. No second server or pip packages are needed.
 
 ## Quick start
 
-Run the quick profile from a writable, disk-backed directory on an idle server.
+Run the quick profile from a writable, disk-backed directory on an idle server. **Quick and VPN runs transfer 18 MiB of test data** plus protocol overhead. CPU runs try to install missing sysbench from your configured repositories when permitted.
 
 ```sh
 curl -fsSL https://chownyourlife.github.io/serverbench/ | bash
 ```
 
-For repeated measurements or a longer run with a JSON report, pass the profile after `bash -s`.
+Use the VPN profile to test packet encryption, UDP, TCP, scheduling and public internet paths without disk or database workloads.
+
+```sh
+curl -fsSL https://chownyourlife.github.io/serverbench/ | bash -s vpn
+```
+
+For repeated local measurements or a longer run with a JSON report, pass the profile after `bash -s`.
 
 ```sh
 curl -fsSL https://chownyourlife.github.io/serverbench/ | bash -s standard
 curl -fsSL https://chownyourlife.github.io/serverbench/ | bash -s full --json run.json
 ```
 
-The [Bash launcher](docs/serverbench.sh) needs curl, sha256sum and Python 3.8+. It downloads the [pinned benchmark](https://raw.githubusercontent.com/ChownYourLife/serverbench/631bafd4972cc2dfc6c1c2a7584314962491aee2/serverbench.py), checks its SHA-256 digest and removes the temporary download on exit. The launcher URL tracks the current release. To inspect the pinned code first, use the download instructions below.
+To skip public tests and package installation, run `curl -fsSL https://chownyourlife.github.io/serverbench/ | bash -s quick --no-internet --no-install`. The launcher still downloads the benchmark itself.
+
+The [Bash launcher](docs/serverbench.sh) needs curl, sha256sum and Python 3.8+. It downloads the [pinned benchmark](https://raw.githubusercontent.com/ChownYourLife/serverbench/b3f2de829e7ac908575815a09c32988fba7b0e67/serverbench.py), checks its SHA-256 digest and removes the temporary download on exit. The launcher URL tracks the current release. To inspect the pinned code first, use the download instructions below.
 
 **The benchmarks generate real CPU load and disk writes.** Choose a maintenance window for production hosts.
 
 ### Profiles
 
-| Profile | Runs per workload | Timed sample | Disk file | Automatic worker limit |
-| --- | ---: | ---: | ---: | ---: |
-| `quick` (Bash default) | 1 | 1 s | 64 MiB | 2 |
-| `standard` (Python default) | 3 | 3 s | 256 MiB | 8 |
-| `full` | 5 | 10 s | 1 GiB | All available |
+| Profile | Local runs | Timed sample | Disk file | CPU worker cap | Download / upload per city | Total payload |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `quick` (Bash default) | 1 | 1 s | 64 MiB | 2 | 4 / 2 MiB | 18 MiB |
+| `standard` (Python default) | 3 | 3 s | 256 MiB | 8 | 8 / 4 MiB | 36 MiB |
+| `full` | 5 | 10 s | 1 GiB | All available | 16 / 4 MiB | 60 MiB |
+| `vpn` | 2 | 2 s | None | — | 4 / 2 MiB | 18 MiB |
 
 Automatic CPU workers respect process affinity and round a visible fractional cgroup CPU quota up to the next whole worker. Memory tests can use fewer workers on small machines. The script runs both single-threaded and parallel tests when multiple workers are available.
 
-### Optional tools
+### Tools and privileges
 
-The local rating works without extra benchmark packages. If available, OpenSSL adds AES-256-GCM, sysbench 1.x adds prime-number tests, and fio 3 adds four mixed disk tests. For remote network tests, install iperf3 on both hosts and specify a peer. ServerBench never installs packages or submits results.
+The benchmark runs as a regular user. When the CPU suite is selected and sysbench is missing, ServerBench attempts to install it with apt-get, dnf, yum, apk, pacman or zypper. Only the package manager runs with elevated privileges, using root or non-interactive `sudo -n`. APT may refresh its package index. Installed packages and dependencies remain on the host. A failed installation leaves the built-in tests available. Use `--no-install` to skip this step entirely.
+
+OpenSSL adds AES-256-GCM to CPU runs and is required for the VPN encryption score. Optional fio 3 adds four mixed disk tests. Only the private peer test needs iperf3. VPN mode skips the general CPU suite and sysbench setup.
 
 ### Download and inspect first
 
 ```sh
-curl -fSsL https://raw.githubusercontent.com/ChownYourLife/serverbench/631bafd4972cc2dfc6c1c2a7584314962491aee2/serverbench.py -o serverbench.py
-echo '2ce53e75968d7163bf32bd6284fc872187a3e15dd8ff144e34a2de5361840513  serverbench.py' | sha256sum -c -
+curl -fSsL https://raw.githubusercontent.com/ChownYourLife/serverbench/b3f2de829e7ac908575815a09c32988fba7b0e67/serverbench.py -o serverbench.py
+echo '5d022b1b4737f557da4ad022ed3df5d99c186827c4ffacee4d7beddfd289c4d8  serverbench.py' | sha256sum -c -
 less serverbench.py
 python3 -I serverbench.py --help
 ```
@@ -61,15 +72,54 @@ python3 -I serverbench.py --only disk,sqlite --size-mib 2048 --disk-dir /mnt/dat
 
 # Emit JSON on stdout and progress on stderr
 python3 -I serverbench.py --profile quick --json -
+
+# Run only the three public location tests
+python3 -I serverbench.py --profile quick --only internet
+
+# Test a VPN host and save a report
+python3 -I serverbench.py -s vpn --json vpn.json
 ```
 
-Use a new report filename. ServerBench creates reports with owner-only permissions and refuses to overwrite an existing file. Reports include system details, interface names, filesystem paths and any peer you specify. Review those fields before sharing. The script never uploads reports or installs tools.
+Use a new report filename. ServerBench creates owner-only reports and refuses to overwrite an existing file. Review system details, interface names, filesystem paths and peer addresses before sharing. The script never uploads reports.
+
+## Public internet tests
+
+The `internet` suite runs once per invocation, independent of `--seconds` and `--runs`. It contacts three Clouvider sites listed in the [LibreSpeed public directory](https://librespeed.org/backend-servers/servers.php). Each operator can see your source IP. The upload contains only generated random bytes. The table above excludes headers, probes, retransmissions, package downloads and any separately requested iperf3 traffic.
+
+- **Speed** measures one real HTTPS download and upload per city in decimal Mbit/s. Timing excludes initial connection setup and includes the response. The benchmark checks the status and byte count. Short, single-connection tests can underestimate sustained capacity on fast or distant links.
+- **Ping and jitter** use 20 ICMP echo requests spaced 200 ms apart. ServerBench tries the system ping utility if Linux denies access to ping sockets. Ping is the median round trip. Jitter is the mean absolute difference between consecutive successful round trips. With fewer than two replies, six HTTPS requests supply application-level latency and jitter instead. Each result names the method.
+- **Packet loss** is the percentage of unanswered ICMP requests when at least one reply arrives. Resolution is five percentage points. If ICMP is unavailable or silent, the report shows `N/A` and excludes unknown loss from scoring. Filtering and rate limiting can affect ICMP independently of application traffic.
+- **Path MTU and retransmits** come from [Linux TCP_INFO](https://github.com/torvalds/linux/blob/master/include/uapi/linux/tcp.h) on the HTTPS socket when available. They describe the kernel's current route estimate and TCP resend count. They do not measure a tunnel's inner MTU or UDP loss.
+
+ServerBench records each location under `internet.locations` in JSON. A failed site is listed with its error. At least two successful locations are required for an internet score. Use `--no-internet` for local tests. An explicit `--only` list runs exactly those suites, so include `internet` if desired.
+
+## VPN profile
+
+The VPN profile measures the host and the routes in use. It never starts a tunnel, edits routes or reads VPN configuration. Public tests follow normal system routing. To compare a working VPN with a direct route, run the profile once on each route and check that traffic actually traverses the intended interface.
+
+Local tests use 64-byte and 1,200-byte messages for ChaCha20-Poly1305 and connected UDP loopback echo. The UDP packet rate counts both datagrams in each round trip. Latency includes Python and kernel overhead. The profile also measures TCP echo, bulk loopback, sleep overshoot and interprocess pipe latency. These measurements do not directly establish the throughput of a specific tunnel protocol.
 
 ## Server rating
 
-The terminal shows six category scores and a weighted total out of 100. JSON saves the same information under `rating`, including the formula version, median inputs, weights and missing categories. Use the same profile, worker count, duration and disk size when comparing hosts. Prefer repeated measurements on idle machines.
+The terminal shows category scores and a weighted total out of 100. JSON saves the mode, formula version, inputs, weights and missing categories under `rating`. Compare runs with matching profiles, locations, probe methods, worker counts, durations and disk sizes. A score of 75 means performance at the reference level on average. These fixed targets are design choices, independent of any fleet percentile.
 
-**Version 1 uses fixed reference targets.** These are ServerBench design choices. A score of 75 means performance at the reference level on average. It does not mean the host beats 75% of servers. The score measures the workloads below and cannot predict uptime, application performance or internet quality.
+**Version 2** gives the internet 20% of the regular server score and 40% of the VPN score. The four internet reference values are 100 Mbit/s down, 50 Mbit/s up, 100 ms ping and 5 ms jitter. Each uses the median across successful cities. When available, mean ICMP loss across responding cities contributes a fifth, equally weighted metric. Its score starts at 100 and loses 10 points per percentage point of loss, with a floor of zero.
+
+| Category | Server | VPN |
+| --- | ---: | ---: |
+| Internet | 20% | 40% |
+| CPU | 24% | — |
+| Memory | 12% | — |
+| Disk | 20% | — |
+| SQLite | 12% | — |
+| Scheduler | 8% | 6% |
+| TCP loopback | 4% | 12% |
+| ChaCha20-Poly1305 | — | 24% |
+| UDP loopback | — | 18% |
+
+VPN encryption uses 500 MiB/s at 1,200 bytes as its reference. UDP uses 400,000 packets/s at 64 bytes, 350,000 packets/s at 1,200 bytes and 8 µs p99 at 1,200 bytes. With public testing disabled, local VPN weights are 40% crypto, 30% UDP, 20% TCP loopback and 10% scheduler.
+
+**Local server scores** retain version 1. The reference values below also apply to these categories in version 2.
 
 | Category | Weight | Reference values for 75 points |
 | --- | ---: | --- |
@@ -82,7 +132,7 @@ The terminal shows six category scores and a weighted total out of 100. JSON sav
 
 For throughput, divide the measured median by its reference. For latency, divide the reference by the measured median. Score each ratio with `clamp(75 + 12.5 × log2(ratio), 0, 100)`. A twofold improvement earns 12.5 points before the cap. A zero throughput earns 0 and zero measured latency earns 100. Average the metrics within each category, round to one decimal, then take the weighted mean and round again. With a single worker, the same CPU measurement represents both single-thread speed and total tested capacity.
 
-**Partial runs** show only complete categories. If any category is missing, `rating.overall` is `null`. Buffered disk results are excluded because they may measure the page cache. Choose a filesystem supporting direct I/O for a complete rating. Extra tools, multi-thread memory tests and remote network measurements have no weight, so they can be compared separately.
+**Partial runs** show only complete categories. If a required category is missing, `rating.overall` is `null`. Buffered disk results are excluded because they may measure the page cache. Choose a filesystem supporting direct I/O for a complete server rating. Optional CPU tools, fio, multi-thread memory tests and private iperf3 measurements carry no weight.
 
 ## What the numbers mean
 
@@ -111,7 +161,7 @@ The header shows uptime, load averages, detected virtualization, swap, available
 - The file size controls space usage. Multiple write passes, SQLite journaling and filesystem behavior can make total writes much larger. Total run time depends on the number of workloads, repetitions and storage speed.
 - ServerBench requests direct I/O and labels a buffered fallback when direct I/O is unavailable. Filesystem, hypervisor and controller caches may affect either mode. Compare equivalent mount types and I/O modes. Choose a larger file for fast storage.
 
-## Measure a real network path
+## Optional private iperf3 tests
 
 Use a second host you control with iperf3 installed on both machines. Restrict access to the test client. Start the server on the peer's test interface, replacing the example IP with its own address.
 
@@ -127,7 +177,7 @@ python3 -I serverbench.py --only network --peer 192.0.2.10 --udp-mbps 50 --secon
 python3 -I serverbench.py --only network --peer 2001:db8::10 --ip-version 6
 ```
 
-Use `--ip-version 4` or `--ip-version 6` to select the [iperf3 address family](https://software.es.net/iperf/invoking.html) for a peer. The default port is 5201. Use `--port` on the client and `-p` on the peer to change it. Stop the peer with Ctrl+C after testing. Without `--peer`, all benchmark network traffic stays on loopback.
+Use `--ip-version 4` or `--ip-version 6` to select the [iperf3 address family](https://software.es.net/iperf/invoking.html) for a peer. The default port is 5201. Use `--port` on the client and `-p` on the peer to change it. Stop the peer with Ctrl+C after testing. Use `--only network` without `--peer` for TCP loopback alone.
 
 ## Related benchmarks
 
