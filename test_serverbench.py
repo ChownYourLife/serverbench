@@ -1,5 +1,6 @@
 """Run with python3 -m unittest on Linux in a writable, disk-backed checkout."""
 
+import io
 import json
 import os
 import subprocess
@@ -18,6 +19,22 @@ def run_cli(*args):
 
 
 class ServerBenchTests(unittest.TestCase):
+    def test_terminal_display_preserves_report(self):
+        terminal = io.StringIO()
+        terminal.isatty = lambda: True
+        with patch.object(sys, "stdout", terminal), patch.object(sys, "argv", ["serverbench.py", "--runs", "2"]):
+            with patch.dict(os.environ, {"TERM": "xterm", "COLUMNS": "80"}):
+                os.environ.pop("NO_COLOR", None)
+                run = bench.Benchmark(bench.arguments())
+                title = "SHA-256 / 1 thread(s)"
+                run.test(title, lambda: {"MiB/s": 1234.5})
+                self.assertIn("\033[", terminal.getvalue())
+                self.assertIn("Running 2/2", terminal.getvalue())
+                self.assertIn("1,234.50 MiB/s  0.0% CV", terminal.getvalue())
+                self.assertEqual(run.report["tests"][title]["samples"], [{"MiB/s": 1234.5}] * 2)
+                os.environ["NO_COLOR"] = "1"
+                self.assertFalse(bench.Benchmark(bench.arguments()).color)
+
     def test_bash_launcher(self):
         root = Path(__file__).resolve().parent
         launcher = (root / "docs/serverbench.sh").read_text()
@@ -89,10 +106,13 @@ class ServerBenchTests(unittest.TestCase):
             self.assertEqual(set(path.iterdir()), {keep, report})
 
     def test_failure_retains_other_results(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"COLUMNS": "44"}):
             result = run_cli("--only", "disk,network", "--disk-dir", os.path.join(folder, "absent"),
                              "--json", "-")
         self.assertEqual(result.returncode, 1)
+        self.assertIn("Finished with errors", result.stderr)
+        self.assertNotIn("\033", result.stderr)
+        self.assertTrue(all(len(line) <= 44 for line in result.stderr.splitlines()))
         data = json.loads(result.stdout)
         self.assertIn("disk", data["errors"])
         self.assertGreater(data["tests"]["TCP loopback / bulk"]["summary"]["Gbit/s"]["median"], 0)

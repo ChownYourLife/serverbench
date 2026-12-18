@@ -17,7 +17,7 @@ curl -fsSL https://chownyourlife.github.io/serverbench/ | bash -s standard
 curl -fsSL https://chownyourlife.github.io/serverbench/ | bash -s full --json run.json
 ```
 
-The [Bash launcher](docs/serverbench.sh) needs curl, sha256sum and Python 3.8+. It downloads the [pinned benchmark](https://raw.githubusercontent.com/ChownYourLife/serverbench/a250d820b99038c6b15921551593b8f5eda796a4/serverbench.py), checks its SHA-256 digest and removes the temporary download on exit. The launcher URL tracks the current release. To inspect the pinned code first, use the download instructions below.
+The [Bash launcher](docs/serverbench.sh) needs curl, sha256sum and Python 3.8+. It downloads the [pinned benchmark](https://raw.githubusercontent.com/ChownYourLife/serverbench/34117524e95a2cd02990325f3e248edb728d954d/serverbench.py), checks its SHA-256 digest and removes the temporary download on exit. The launcher URL tracks the current release. To inspect the pinned code first, use the download instructions below.
 
 **The benchmarks generate real CPU load and disk writes.** Choose a maintenance window for production hosts.
 
@@ -34,8 +34,8 @@ Automatic CPU workers respect process affinity and round a visible fractional cg
 ### Download and inspect first
 
 ```sh
-curl -fSsL https://raw.githubusercontent.com/ChownYourLife/serverbench/a250d820b99038c6b15921551593b8f5eda796a4/serverbench.py -o serverbench.py
-echo 'e5bae0ecbe47e76d556f268785f351c54bcf11e6a43ebd0e9c2040bbb96773dc  serverbench.py' | sha256sum -c -
+curl -fSsL https://raw.githubusercontent.com/ChownYourLife/serverbench/34117524e95a2cd02990325f3e248edb728d954d/serverbench.py -o serverbench.py
+echo 'e69bf654abf0a815e6704832c09764a7d1b6c1a6bf5bcd98e0563a45a7f80c4b  serverbench.py' | sha256sum -c -
 less serverbench.py
 python3 -I serverbench.py --help
 ```
@@ -62,6 +62,8 @@ python3 -I serverbench.py --profile quick --json -
 Use a new report filename. ServerBench creates reports with owner-only permissions and refuses to overwrite an existing file. Reports include system details, interface names, filesystem paths and any peer you specify. Review those fields before sharing. The script never uploads reports or installs tools.
 
 ## What the numbers mean
+
+In an interactive terminal, the current workload and run number update in place. Each section shows the main measurement on the right, with latency percentiles and operation counts below. The layout adapts to narrow terminals. Set `NO_COLOR=1` to disable ANSI styling and live updates. Redirected output is plain text, and `--json -` keeps the display on stderr.
 
 | Suite | Workload | How to read it |
 | --- | --- | --- |
