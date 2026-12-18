@@ -19,6 +19,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import zlib
@@ -28,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter as clock
 
-VERSION = "1.0"
+VERSION = "1.1"
 MIB = 1024 ** 2
 SUITES = ("cpu", "memory", "scheduler", "disk", "sqlite", "network")
 # Runs, seconds per timed sample, disk MiB, automatic worker limit.
@@ -331,7 +332,10 @@ def scratch(bench, size):
     if "storage" not in bench.report:
         bench.report["storage"] = {"directory": str(directory), "filesystem": fs,
                                    "device": dev, "free_mib": free // MIB}
-        bench.show(f"  {directory}  |  {fs}  |  {free // MIB:,} MiB free")
+        details = [str(directory), fs, f"{free // MIB:,} MiB free"]
+        if "disk" in bench.args.only:
+            details.append(f"{bench.args.size_mib:,} MiB test file")
+        bench.info("Volume", bench.sep.join(details))
     return tempfile.TemporaryDirectory(prefix="serverbench-", dir=directory)
 
 
@@ -578,10 +582,33 @@ def network(bench):
             bench.test(f"iperf3 {label} {direction}", lambda: transfer(reverse, udp))
 
 
+def count(n, label):
+    if isinstance(n, float) and n.is_integer():
+        n = int(n)
+    return f"{n:,} {label}" + ("" if n == 1 else "s")
+
+
+def metric(key, value):
+    number = f"{value:,}" if isinstance(value, int) else f"{value:,.2f}"
+    if key == "seconds":
+        return f"{value * 1000:,.2f} ms" if value < 1 else f"{number} s"
+    if key == "loss %":
+        return f"loss {number}%"
+    if key in ("operations", "round trips", "wakeups", "retransmits"):
+        return count(value, "op" if key == "operations" else key[:-1])
+    name, _, unit = key.rpartition(" ")
+    return f"{name} {number} {unit}".strip()
+
+
 class Benchmark:
     def __init__(self, args):
         self.args = args
         self.stream = sys.stderr if args.json == "-" else sys.stdout
+        tty = self.stream.isatty() and os.environ.get("TERM") != "dumb"
+        self.color = tty and "NO_COLOR" not in os.environ
+        self.unicode = tty and (self.stream.encoding or "").lower() in ("utf-8", "utf8")
+        self.width = max(20, min(shutil.get_terminal_size().columns - 4, 92))
+        self.sep = ("·" if self.unicode else "|").center(5 if self.width >= 72 else 3)
         info = inventory()
         capacity = min(info["affinity_cpus"], math.ceil(info["quota_cpus"] or info["affinity_cpus"]))
         cap = PROFILES[args.profile][3]
@@ -592,22 +619,90 @@ class Benchmark:
             "system": info, "before": snapshot(), "tests": {}, "notes": [], "errors": {},
         }
 
-    def show(self, message):
-        print(message, file=self.stream, flush=True)
+    def paint(self, text, style):
+        return f"\033[{style}m{text}\033[0m" if self.color and style else text
+
+    def show(self, message=""):
+        print("  " + message if message else "", file=self.stream, flush=True)
+
+    def rule(self, label=""):
+        prefix = label + "  " if label else ""
+        line = ("─" if self.unicode else "-") * (self.width - len(prefix))
+        self.show(self.paint(prefix, "1;36") + self.paint(line, "2"))
+
+    def wrap(self, text, width):
+        line = ""
+        for field in text.split(self.sep):
+            if line and len(line + self.sep + field) > width:
+                yield line
+                line = ""
+            if len(field) > width:
+                parts = textwrap.wrap(field, width) or [""]
+                yield from parts[:-1]
+                field = parts[-1]
+            line = line + self.sep + field if line else field
+        yield line
+
+    def info(self, label, text, style="2"):
+        text = "".join(c if c.isprintable() else " " for c in text)
+        for i, line in enumerate(self.wrap(text, self.width - 11)):
+            self.show(self.paint(f"{label if i == 0 else '':<11}", style) + line)
+
+    def pair(self, left, right, left_style="", right_style="1;32"):
+        gap = self.width - len(left) - len(right)
+        if gap >= 2:
+            self.show(self.paint(left, left_style) + " " * gap + self.paint(right, right_style))
+        else:
+            for line in self.wrap(left, self.width):
+                self.show(self.paint(line, left_style))
+            for line in self.wrap(right, self.width):
+                self.show(self.paint(line.rjust(self.width), right_style))
 
     def note(self, message):
         self.report["notes"].append(message)
-        self.show("  " + message)
+        self.info("Note", message, "33")
+
+    def result(self, title, summary):
+        key = next(iter(summary))
+        name, _, detail = title.rpartition(" / ") if key == "read IOPS" else title.partition(" / ")
+        detail = detail.replace(" / ", " · " if self.unicode else " / ")
+        values = {k: metric(k, s["median"]) for k, s in summary.items()}
+        if self.unicode:
+            values = {k: v.replace(" us", " µs") for k, v in values.items()}
+        primary = values.pop(key)
+        if "seconds" in values:
+            detail += " in " + values.pop("seconds")
+        if self.args.runs > 1:
+            primary += f"  {summary[key]['cv_pct']:.1f}% CV"
+        label = name
+        extras = list(values.values())
+        if detail:
+            room = self.width - len(detail) - len(primary) - 2
+            if room < len(name) + 2:
+                extras.insert(0, detail)
+            else:
+                label = name.ljust(27 if room >= 27 else len(name) + 2) + detail
+        self.pair(label, primary)
+        if extras:
+            for line in self.wrap(self.sep.join(extras), self.width - 3):
+                self.show(self.paint("   " + line, "2"))
 
     def test(self, title, sample):
-        self.show("  " + title)
         results = []
         self.report["tests"][title] = {"samples": results}
-        for _ in range(self.args.runs):
-            values = sample()
-            if not values or not all(math.isfinite(x) for x in values.values()):
-                raise ValueError("invalid result")
-            results.append(values)
+        display = re.sub(r"(\d+) thread\(s\)", lambda m: count(int(m[1]), "thread"), title)
+        try:
+            for i in range(self.args.runs):
+                if self.color:
+                    step = f"  Running {i + 1}/{self.args.runs}   {display}"
+                    print("\r\033[K" + self.paint(step[:self.width], "33"), end="", file=self.stream, flush=True)
+                values = sample()
+                if not values or not all(math.isfinite(x) for x in values.values()):
+                    raise ValueError("invalid result")
+                results.append(values)
+        finally:
+            if self.color:
+                print("\r\033[K", end="", file=self.stream, flush=True)
         summary = {}
         for key in dict.fromkeys(k for row in results for k in row):
             data = [run[key] for run in results if key in run]
@@ -615,51 +710,73 @@ class Benchmark:
             summary[key] = {"median": statistics.median(data), "min": min(data), "max": max(data),
                             "cv_pct": statistics.pstdev(data) * 100 / mean if mean else 0}
         self.report["tests"][title]["summary"] = summary
-        line = "  |  ".join(f"{k} {s['median']:,}" if isinstance(s["median"], int)
-                           else f"{k} {s['median']:,.2f}" for k, s in summary.items())
-        if self.args.runs > 1:
-            first = next(iter(summary.values()))
-            line += f"   (CV {first['cv_pct']:.1f}%)"
-        self.show("    " + line)
+        self.result(display, summary)
 
     def run(self):
         start = clock()
         args = self.args
         info = self.report["system"]
-        self.show(f"ServerBench {VERSION}  |  {info['os']}  |  {info['kernel']} {info['arch']}")
-        self.show(f"{info['cpu']}  |  affinity {info['affinity_cpus']}  |  CPU quota {info['quota_cpus'] or 'unknown/unlimited'}")
+        self.show()
+        logo = "▂▄▆█  " if self.unicode else ""
+        settings = self.sep.join([args.profile.upper(), count(args.workers, "worker"),
+                                  count(args.runs, "run"), f"{args.seconds}s per sample"])
+        self.pair(f"{logo}ServerBench  v{VERSION}", settings, "1;36", "1")
+        self.rule()
+        self.info("System", self.sep.join([info["os"], "Linux " + info["kernel"], info["arch"]]))
+        self.info("Processor", info["cpu"])
+        quota = info["quota_cpus"] or "unknown/unlimited"
+        self.info("CPU", self.sep.join([count(info["affinity_cpus"], "CPU") + " allowed", f"quota {quota}"]))
         limit = f"{info['memory_limit_mib']:,} MiB" if info["memory_limit_mib"] is not None else "unknown/unlimited"
-        self.show(f"RAM {info['ram_mib']:,} MiB host  |  {info['available_mib']:,} MiB available  |  limit {limit}")
-        self.show(f"{args.profile}  |  {args.workers} workers  |  {args.runs} run(s)  |  {args.seconds}s timed samples")
+        self.info("Memory", self.sep.join([f"{info['ram_mib']:,} MiB host", f"{info['available_mib']:,} MiB available",
+                                          f"limit {limit}"]))
         if args.runs > 1:
-            self.show("Medians shown. CV measures variation in the first metric on each line.")
-        if "disk" in args.only:
-            self.show(f"Temporary disk file: {args.size_mib} MiB")
+            self.info("Results", "Medians across runs. CV shows variation in the main result.")
         if args.peer:
-            self.show(f"Network peer: {args.peer} port {args.port}  |  {args.streams} TCP stream(s)")
+            self.info("Peer", self.sep.join([args.peer, f"port {args.port}", count(args.streams, "TCP stream")]))
         errors = self.report["errors"]
+        section = 0
         try:
             for name, run in [("cpu", cpu), ("memory", memory), ("scheduler", scheduler),
                               ("disk", disk), ("sqlite", sqlite), ("network", network)]:
                 if name not in args.only:
                     continue
-                self.show("\n" + name.upper())
+                section += 1
+                self.show()
+                self.rule(f"{section:02}  {name.upper()}")
                 try:
                     if name == "cpu" and limits()["available_mib"] < args.workers * 4 + 16:
                         raise RuntimeError("insufficient free memory, reduce --workers")
                     run(self)
                 except Exception as exc:
                     errors[name] = f"{type(exc).__name__}: {exc}"
-                    self.show("  ERROR " + errors[name])
+                    self.info("ERROR", errors[name], "1;31")
         except KeyboardInterrupt:
             errors["interrupted"] = "run interrupted"
         self.report["after"] = snapshot()
         self.report["activity"] = cpu_activity(self.report["before"], self.report["after"])
         self.report["elapsed_seconds"] = clock() - start
-        activity = "  |  ".join(f"{key} {value}" for key, value in self.report["activity"].items())
-        self.show("\n" + activity)
+        activity = self.report["activity"]
         completed = sum("summary" in item for item in self.report["tests"].values())
-        self.show(f"{completed} workloads completed in {clock() - start:.1f}s  |  {len(errors)} error(s)")
+        self.show()
+        self.rule()
+        status = "Finished with errors" if errors else "Complete"
+        if "interrupted" in errors:
+            status = "Interrupted"
+        if self.unicode:
+            status = ("!  " if errors else "✓  ") + status
+        totals = self.sep.join([count(completed, "workload"), f"{self.report['elapsed_seconds']:.1f} s",
+                                count(len(errors), "error")])
+        self.pair(status, totals, "1;31" if errors else "1;32", "1")
+        if "host_busy_pct" in activity:
+            self.info("Host CPU", self.sep.join([f"{activity['host_busy_pct']}% busy",
+                                                f"{activity['host_iowait_pct']}% I/O wait",
+                                                f"{activity['host_steal_pct']}% steal"]))
+        if "nr_throttled" in activity:
+            text = count(activity["nr_throttled"], "throttled period")
+            if activity.get("throttled_usec") or activity.get("throttled_time"):
+                seconds = activity.get("throttled_usec", 0) / 1e6 + activity.get("throttled_time", 0) / 1e9
+                text += self.sep + metric("seconds", seconds) + " throttled"
+            self.info("Cgroup", text)
         return 130 if "interrupted" in errors else int(bool(errors))
 
 
@@ -678,7 +795,7 @@ def main():
         result = bench.run()
         json.dump(bench.report, output, indent=2, allow_nan=False)
         output.write("\n")
-    bench.show("Report: " + args.json)
+    bench.info("Report", args.json, "1;36")
     return result
 
 
