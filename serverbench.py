@@ -29,11 +29,43 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter as clock
 
-VERSION = "1.1"
+VERSION = "1.2"
 MIB = 1024 ** 2
 SUITES = ("cpu", "memory", "scheduler", "disk", "sqlite", "network")
 # Runs, seconds per timed sample, disk MiB, automatic worker limit.
 PROFILES = {"quick": (1, 1, 64, 2), "standard": (3, 3, 256, 8), "full": (5, 10, 1024, None)}
+
+# Weight and 75-point references. Latencies in microseconds are lower-is-better.
+RATING = {
+    "CPU": (30, {"sha_single": 1000, "sha_parallel": 4000, "deflate_single": 60, "deflate_parallel": 240}),
+    "Memory": (15, {"copy_mib_s": 16000, "fill_mib_s": 24000}),
+    "Disk": (25, {"read_mib_s": 1000, "write_mib_s": 750, "read_iops": 12000, "sync_iops": 3000}),
+    "SQLite": (15, {"lookups_s": 250000, "commits_s": 3000}),
+    "Scheduler": (10, {"wake_p95_us": 200, "pipe_p50_us": 10}),
+    "Loopback": (5, {"echo_p50_us": 10, "bulk_gbit_s": 25}),
+}
+
+
+def rate(inputs):
+    scores = {}
+    missing = []
+    for category, (weight, targets) in RATING.items():
+        if not targets.keys() <= inputs.keys():
+            missing.append(category)
+            continue
+        points = []
+        for key, target in targets.items():
+            value = inputs[key]
+            latency = key.endswith("_us")
+            if value <= 0:
+                points.append(100 if latency else 0)
+                continue
+            ratio = target / value if latency else value / target
+            points.append(max(0, min(100, 75 + 12.5 * math.log2(ratio))))
+        scores[category] = {"score": round(statistics.mean(points), 1), "weight": weight}
+    total = sum(item["score"] * item["weight"] for item in scores.values()) / 100
+    return {"version": 1, "overall": None if missing else round(total, 1),
+            "categories": scores, "missing": missing, "inputs": inputs}
 
 
 def arguments():
@@ -53,8 +85,9 @@ Examples
 Run on an idle server. Tests consume real CPU, memory, I/O and bandwidth.
 Disk and SQLite use private scratch files. Sequential I/O makes one whole
 pass per sample. Random I/O and commits stop at time or operation limits.
-If installed, fio 3 adds a direct, mixed QD32 workload. Only --peer sends
-network test traffic off host. Run iperf3 -s on an authorized peer first.
+Optional local tools: fio 3, OpenSSL and sysbench. Only --peer sends network
+test traffic off host. Run iperf3 -s on an authorized peer first.
+The overall rating requires all six local suites and direct disk I/O.
 JSON includes hardware details and test paths. Use a new filename.""")
     parser.add_argument("--version", action="version", version="ServerBench " + VERSION)
     parser.add_argument("--profile", choices=PROFILES, default="standard")
@@ -65,6 +98,7 @@ JSON includes hardware details and test paths. Use a new filename.""")
     parser.add_argument("--disk-dir", type=Path, default=Path("."), help="existing test directory (default: current)")
     parser.add_argument("--size-mib", type=int, help="disk test file size in MiB (16-16384)")
     parser.add_argument("--peer", help="authorized iperf3 host for TCP upload and download")
+    parser.add_argument("--ip-version", choices=["4", "6"], help="force IPv4 or IPv6 for --peer")
     parser.add_argument("--port", type=int, default=5201, help="iperf3 server port (default: 5201)")
     parser.add_argument("--streams", type=int, default=1, help="parallel TCP streams (1-32)")
     parser.add_argument("--udp-mbps", type=int, help="also test UDP each way at this many Mbit/s")
@@ -87,8 +121,8 @@ JSON includes hardware details and test paths. Use a new filename.""")
     if args.peer is not None:
         if "network" not in args.only or not re.fullmatch(r"[a-zA-Z0-9_:][a-zA-Z0-9_:%.-]*", args.peer):
             parser.error("--peer requires the network suite and a hostname or IP address")
-    elif args.udp_mbps or args.port != 5201 or args.streams != 1:
-        parser.error("--port, --streams and --udp-mbps require --peer")
+    elif args.udp_mbps or args.port != 5201 or args.streams != 1 or args.ip_version:
+        parser.error("--port, --streams, --ip-version and --udp-mbps require --peer")
     if args.json is not None and not args.json:
         parser.error("--json requires a filename or -")
     if not sys.platform.startswith("linux") or sys.version_info < (3, 8):
@@ -167,6 +201,17 @@ def inventory():
             key, value = line.split(":", 1)
             info[key.strip()] = value.strip()
     flags = (info.get("flags") or info.get("Features", "")).split()
+    uptime = read("/proc/uptime").partition(".")[0]
+    virt = "hypervisor" if "hypervisor" in flags else "unknown"
+    if Path("/.dockerenv").exists():
+        virt = "docker"
+    elif Path("/run/.containerenv").exists():
+        virt = "container"
+    elif shutil.which("systemd-detect-virt"):
+        try:
+            virt = command(["systemd-detect-virt"], 3).strip() or virt
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            pass
     model = info.get("model name") or info.get("cpu model") or info.get("Processor")
     if not model and "CPU part" in info:
         model = "%s implementer %s part %s" % (platform.machine(), info.get("CPU implementer"), info["CPU part"])
@@ -191,6 +236,9 @@ def inventory():
         "os": release.get("PRETTY_NAME", "Linux").strip('"'), "kernel": platform.release(),
         "arch": platform.machine(), "python": platform.python_version(), "zlib": zlib.ZLIB_RUNTIME_VERSION,
         "cpu": model or platform.machine(), "logical_cpus": os.cpu_count(),
+        "uptime_seconds": int(uptime) if uptime.isdigit() else None, "virtualization": virt,
+        "tcp_congestion_control": read("/proc/sys/net/ipv4/tcp_congestion_control"),
+        "cpu_mhz": info.get("cpu MHz"), "virtualization_flags": sorted(set(flags) & {"vmx", "svm"}),
         "physical_cores": len(topology) or None, "sockets": len({k for k, _ in topology}) or None,
         "numa_nodes": read("/sys/devices/system/node/online"),
         "governor": read(cpu / "cpu0/cpufreq/scaling_governor"), "hypervisor_flag": "hypervisor" in flags,
@@ -275,11 +323,48 @@ def cpu(bench):
     data = random.Random(42).getrandbits(8 * MIB).to_bytes(MIB, "little")
     # Repeat adjacent 8 KiB chunks inside the DEFLATE window.
     mixed = b"".join(data[i:i + 8192] * 2 for i in range(0, MIB // 2, 8192))
-    for title, op in [("SHA-256", lambda: hashlib.sha256(data).digest()),
-                      ("DEFLATE level 6", lambda: zlib.compress(mixed, 6))]:
+    for key, title, op in [("sha", "SHA-256", lambda: hashlib.sha256(data).digest()),
+                           ("deflate", "DEFLATE level 6", lambda: zlib.compress(mixed, 6))]:
         for n in thread_counts(bench.args.workers):
-            bench.test(f"{title} / {n} thread(s)", lambda: bandwidth(
+            result = bench.test(f"{title} / {n} thread(s)", lambda: bandwidth(
                 lambda i: op, MIB, n, bench.args.seconds))
+            if n == 1:
+                bench.inputs[key + "_single"] = result["MiB/s"]["median"]
+            if n == bench.args.workers:
+                bench.inputs[key + "_parallel"] = result["MiB/s"]["median"]
+
+    seconds = bench.args.seconds
+
+    def aes():
+        out = command(["openssl", "speed", "-mr", "-elapsed", "-evp", "aes-256-gcm", "-aead",
+                       "-seconds", str(seconds), "-bytes", "16384"], seconds + 15)
+        match = re.search(r"^\+F:\d+:AES-256-GCM:([\d.]+)$", out, re.I | re.M)
+        if not match:
+            raise ValueError("unrecognized OpenSSL speed output")
+        return {"MiB/s": float(match[1]) / MIB}
+
+    def primes():
+        out = command(["sysbench", "cpu", "--cpu-max-prime=10000", f"--threads={n}",
+                       f"--time={seconds}", "run"], seconds + 15)
+        match = re.search(r"events per second:\s+([\d.]+)", out)
+        if not match:
+            raise ValueError("expected sysbench 1.x CPU output")
+        return {"events/s": float(match[1])}
+
+    for tool, test in [("openssl", aes), ("sysbench", primes)]:
+        if not shutil.which(tool):
+            bench.note(f"Optional CPU test skipped. Install {tool} to enable it.")
+            continue
+        try:
+            version = command([tool, "version" if tool == "openssl" else "--version"], 5)
+            bench.report[tool] = version.strip()
+            if tool == "openssl":
+                bench.test("OpenSSL AES-256-GCM / 16 KiB", test)
+            else:
+                for n in thread_counts(bench.args.workers):
+                    bench.test(f"sysbench primes / {n} thread(s)", test)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as exc:
+            bench.note(f"Optional {tool} test unavailable. {exc}")
 
 
 def memory(bench):
@@ -298,8 +383,10 @@ def memory(bench):
                 if action == "copy":
                     return lambda: ctypes.memmove(target, source, size)
                 return lambda: ctypes.memset(target, 0xaa, size)
-            bench.test(f"RAM {action} / {n} thread(s) / {size // MIB} MiB each",
-                       lambda: bandwidth(operation, size, n, bench.args.seconds))
+            result = bench.test(f"RAM {action} / {n} thread(s) / {size // MIB} MiB each",
+                                lambda: bandwidth(operation, size, n, bench.args.seconds))
+            if n == 1:
+                bench.inputs[action + "_mib_s"] = result["MiB/s"]["median"]
         del src, dst
 
 
@@ -313,7 +400,26 @@ def scheduler(bench):
             delays.append(max(0, clock() - start - 0.001))
         return {**latency(delays), "max us": max(delays) * 1e6, "wakeups": len(delays)}
 
-    bench.test("1 ms sleep overshoot", wakeups)
+    def pipe_echo():
+        delays = []
+        echo = "import os\nwhile os.read(0, 1): os.write(1, b'x')"
+        with subprocess.Popen([sys.executable, "-I", "-S", "-c", echo], bufsize=0,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            # Exclude interpreter startup from the measured round trips.
+            child.stdin.write(b"x")
+            if child.stdout.read(1) != b"x":
+                raise OSError("pipe warm-up failed")
+            end = clock() + bench.args.seconds
+            while len(delays) < 100000 and clock() < end:
+                start = clock()
+                child.stdin.write(b"x")
+                if child.stdout.read(1) != b"x":
+                    raise OSError("pipe closed during test")
+                delays.append(clock() - start)
+        return {**latency(delays), "round trips": len(delays)}
+
+    bench.inputs["wake_p95_us"] = bench.test("1 ms sleep overshoot", wakeups)["p95 us"]["median"]
+    bench.inputs["pipe_p50_us"] = bench.test("IPC pipe echo / 2 processes", pipe_echo)["p50 us"]["median"]
 
 
 def scratch(bench, size):
@@ -410,11 +516,14 @@ def disk(bench):
             return {"IOPS": len(delays) / elapsed, **latency(delays), "operations": len(delays)}
 
         try:
-            bench.test(f"Sequential write + flush / 1 MiB / {mode}", lambda: sequential(True))
-            bench.test(f"Sequential read / 1 MiB / {mode}", lambda: sequential(False))
-            bench.test(f"Random read / 4 KiB QD1 / {mode}", lambda: random_io(False, False))
+            write = bench.test(f"Sequential write + flush / 1 MiB / {mode}", lambda: sequential(True))
+            read = bench.test(f"Sequential read / 1 MiB / {mode}", lambda: sequential(False))
+            random_read = bench.test(f"Random read / 4 KiB QD1 / {mode}", lambda: random_io(False, False))
             bench.test(f"Random write / 4 KiB QD1 / {mode}", lambda: random_io(True, False))
-            bench.test(f"Random write + fdatasync / 4 KiB QD1 / {mode}", lambda: random_io(True, True))
+            sync = bench.test(f"Random write + fdatasync / 4 KiB QD1 / {mode}", lambda: random_io(True, True))
+            if direct:
+                bench.inputs.update(write_mib_s=write["MiB/s"]["median"], read_mib_s=read["MiB/s"]["median"],
+                                    read_iops=random_read["IOPS"]["median"], sync_iops=sync["IOPS"]["median"])
         finally:
             os.close(fd)
         if direct:
@@ -434,15 +543,15 @@ def command(argv, timeout, cwd=None):
 
 def fio_mixed(bench, folder, size):
     if not shutil.which("fio") or not (version := command(["fio", "--version"], 10).strip()).startswith("fio-3."):
-        bench.note("Optional QD32 workload skipped. Install fio 3 to enable it.")
+        bench.note("Optional QD32 workloads skipped. Install fio 3 to enable them.")
         return
     bench.report["storage"]["fio"] = version
 
     def sample():
         args = ["fio", "--name=mix", "--filename=data", "--allow_file_create=0", "--ioengine=libaio",
-                "--direct=1", "--iodepth=32", "--bs=4096", "--rw=randrw", "--rwmixread=70",
+                "--direct=1", "--iodepth=32", f"--bs={block}", "--rw=randrw", "--rwmixread=70",
                 "--refill_buffers=1", "--end_fsync=1", "--eta=never", "--output-format=json",
-                f"--size={size}", f"--runtime={bench.args.seconds}"]
+                f"--size={size}", f"--io_size={budget}", f"--runtime={bench.args.seconds}"]
         job = json.loads(command(args, bench.args.seconds + 60, cwd=folder))["jobs"][0]
         if job["error"]:
             raise RuntimeError("fio error %s" % job["error"])
@@ -450,11 +559,14 @@ def fio_mixed(bench, folder, size):
         for op in ("read", "write"):
             stats = job[op]
             result[op + " IOPS"] = stats["iops"]
+            result[op + " MiB/s"] = stats["bw"] / 1024
             if stats["total_ios"]:
                 result[op + " p99 us"] = stats["clat_ns"]["percentile"]["99.000000"] / 1000
         return result
 
-    bench.test("fio 70% read / 30% write / 4 KiB QD32", sample)
+    for block, label in [(4096, "4 KiB"), (65536, "64 KiB"), (524288, "512 KiB"), (MIB, "1 MiB")]:
+        budget = size if block == 4096 else min(size, 256 * MIB)
+        bench.test(f"fio 70% read / 30% write / {label} QD32", sample)
 
 
 def sqlite(bench):
@@ -487,8 +599,9 @@ def sqlite(bench):
             elapsed = clock() - start
             return {"ops/s": len(delays) / elapsed, **latency(delays), "operations": len(delays)}
 
-        bench.test("SQLite indexed lookup / 512 B", lambda: queries(False))
-        bench.test("SQLite update + commit / WAL FULL", lambda: queries(True))
+        lookup = bench.test("SQLite indexed lookup / 512 B", lambda: queries(False))
+        commit = bench.test("SQLite update + commit / WAL FULL", lambda: queries(True))
+        bench.inputs.update(lookups_s=lookup["ops/s"]["median"], commits_s=commit["ops/s"]["median"])
 
 
 def loopback(seconds, bulk):
@@ -540,8 +653,9 @@ def loopback(seconds, bulk):
 
 def network(bench):
     args = bench.args
-    bench.test("TCP loopback / 1 byte echo", lambda: loopback(args.seconds, False))
-    bench.test("TCP loopback / bulk", lambda: loopback(args.seconds, True))
+    echo = bench.test("TCP loopback / 1 byte echo", lambda: loopback(args.seconds, False))
+    bulk = bench.test("TCP loopback / bulk", lambda: loopback(args.seconds, True))
+    bench.inputs.update(echo_p50_us=echo["p50 us"]["median"], bulk_gbit_s=bulk["Gbit/s"]["median"])
     if not args.peer:
         bench.note("Local TCP only. Supply --peer HOST to measure an actual network path.")
         return
@@ -553,6 +667,8 @@ def network(bench):
         # Allow a single-session peer to release its previous control connection.
         time.sleep(0.5)
         cmd = ["iperf3", "-c", args.peer, "-p", str(args.port), "-t", str(args.seconds), "-J"]
+        if args.ip_version:
+            cmd.append("-" + args.ip_version)
         if reverse:
             cmd.append("-R")
         if udp:
@@ -603,6 +719,7 @@ def metric(key, value):
 class Benchmark:
     def __init__(self, args):
         self.args = args
+        self.inputs = {}
         self.stream = sys.stderr if args.json == "-" else sys.stdout
         tty = self.stream.isatty() and os.environ.get("TERM") != "dumb"
         self.color = tty and "NO_COLOR" not in os.environ
@@ -711,6 +828,25 @@ class Benchmark:
                             "cv_pct": statistics.pstdev(data) * 100 / mean if mean else 0}
         self.report["tests"][title]["summary"] = summary
         self.result(display, summary)
+        return summary
+
+    def show_rating(self):
+        rating = self.report["rating"] = rate(self.inputs)
+        self.show()
+        self.rule("SERVER RATING")
+        for label, item in rating["categories"].items():
+            score = item["score"]
+            width = max(0, min(self.width - 30, 40))
+            filled = round(score * width / 100)
+            bar = ("█" if self.unicode else "#") * filled + ("░" if self.unicode else "-") * (width - filled)
+            self.pair(f"{label:<11}{bar}", f"{score:.1f} / 100", "", "1;36")
+        if rating["missing"]:
+            self.info("Unrated", "Missing " + ", ".join(rating["missing"]), "33")
+            if self.report.get("storage", {}).get("direct_requested") is False:
+                self.info("Disk", "Buffered results are excluded from the rating.")
+        else:
+            self.pair("ServerBench rating", f"{rating['overall']:.1f} / 100", "1")
+            self.info("Scale", "Fixed local targets. Compare matching profiles and worker counts.")
 
     def run(self):
         start = clock()
@@ -724,6 +860,19 @@ class Benchmark:
         self.rule()
         self.info("System", self.sep.join([info["os"], "Linux " + info["kernel"], info["arch"]]))
         self.info("Processor", info["cpu"])
+        features = info["cpu_features"] + info["virtualization_flags"]
+        if info["cpu_mhz"]:
+            features.append(info["cpu_mhz"] + " MHz")
+        if features:
+            self.info("Features", ", ".join(features))
+        host = [info["virtualization"], f"{info['swap_mib']:,} MiB swap"]
+        if info["uptime_seconds"] is not None:
+            hours, minutes = divmod(info["uptime_seconds"] // 60, 60)
+            host.append(f"up {hours // 24}d {hours % 24}h {minutes}m")
+        self.info("Host", self.sep.join(host))
+        self.info("Load", "  ".join(f"{n:.2f}" for n in self.report["before"]["load_average"]) + "  (1 / 5 / 15 min)")
+        if info["tcp_congestion_control"]:
+            self.info("TCP", info["tcp_congestion_control"] + " congestion control")
         quota = info["quota_cpus"] or "unknown/unlimited"
         self.info("CPU", self.sep.join([count(info["affinity_cpus"], "CPU") + " allowed", f"quota {quota}"]))
         limit = f"{info['memory_limit_mib']:,} MiB" if info["memory_limit_mib"] is not None else "unknown/unlimited"
@@ -732,7 +881,10 @@ class Benchmark:
         if args.runs > 1:
             self.info("Results", "Medians across runs. CV shows variation in the main result.")
         if args.peer:
-            self.info("Peer", self.sep.join([args.peer, f"port {args.port}", count(args.streams, "TCP stream")]))
+            peer = [args.peer, f"port {args.port}", count(args.streams, "TCP stream")]
+            if args.ip_version:
+                peer.append("IPv" + args.ip_version)
+            self.info("Peer", self.sep.join(peer))
         errors = self.report["errors"]
         section = 0
         try:
@@ -757,6 +909,7 @@ class Benchmark:
         self.report["elapsed_seconds"] = clock() - start
         activity = self.report["activity"]
         completed = sum("summary" in item for item in self.report["tests"].values())
+        self.show_rating()
         self.show()
         self.rule()
         status = "Finished with errors" if errors else "Complete"
