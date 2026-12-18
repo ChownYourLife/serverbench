@@ -12,8 +12,8 @@ main() {
         quick|standard|full|vpn) profile=$1; shift ;;
     esac
 
-    local url='https://raw.githubusercontent.com/ChownYourLife/serverbench/b3f2de829e7ac908575815a09c32988fba7b0e67/serverbench.py'
-    local digest='5d022b1b4737f557da4ad022ed3df5d99c186827c4ffacee4d7beddfd289c4d8'
+    local url='https://raw.githubusercontent.com/ChownYourLife/serverbench/1e2bae33cdbfa43307fe53da48a10938a2a59bec/serverbench.py'
+    local digest='70c79522125946c85d9a656a8f7e827f07f4801ddc5f0bc0d48486208d444495'
     script=$(mktemp)
     trap 'rm -f -- "$script"' EXIT
     curl -qfsSL --proto '=https' --max-time 45 --retry 2 "$url" -o "$script"

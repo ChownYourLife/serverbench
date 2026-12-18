@@ -25,7 +25,7 @@ curl -fsSL https://chownyourlife.github.io/serverbench/ | bash -s full --json ru
 
 To skip public tests and package installation, run `curl -fsSL https://chownyourlife.github.io/serverbench/ | bash -s quick --no-internet --no-install`. The launcher still downloads the benchmark itself.
 
-The [Bash launcher](docs/serverbench.sh) needs curl, sha256sum and Python 3.8+. It downloads the [pinned benchmark](https://raw.githubusercontent.com/ChownYourLife/serverbench/b3f2de829e7ac908575815a09c32988fba7b0e67/serverbench.py), checks its SHA-256 digest and removes the temporary download on exit. The launcher URL tracks the current release. To inspect the pinned code first, use the download instructions below.
+The [Bash launcher](docs/serverbench.sh) needs curl, sha256sum and Python 3.8+. It downloads the [pinned benchmark](https://raw.githubusercontent.com/ChownYourLife/serverbench/1e2bae33cdbfa43307fe53da48a10938a2a59bec/serverbench.py), checks its SHA-256 digest and removes the temporary download on exit. The launcher URL tracks the current release. To inspect the pinned code first, use the download instructions below.
 
 **The benchmarks generate real CPU load and disk writes.** Choose a maintenance window for production hosts.
 
@@ -49,8 +49,8 @@ OpenSSL adds AES-256-GCM to CPU runs and is required for the VPN encryption scor
 ### Download and inspect first
 
 ```sh
-curl -fSsL https://raw.githubusercontent.com/ChownYourLife/serverbench/b3f2de829e7ac908575815a09c32988fba7b0e67/serverbench.py -o serverbench.py
-echo '5d022b1b4737f557da4ad022ed3df5d99c186827c4ffacee4d7beddfd289c4d8  serverbench.py' | sha256sum -c -
+curl -fSsL https://raw.githubusercontent.com/ChownYourLife/serverbench/1e2bae33cdbfa43307fe53da48a10938a2a59bec/serverbench.py -o serverbench.py
+echo '70c79522125946c85d9a656a8f7e827f07f4801ddc5f0bc0d48486208d444495  serverbench.py' | sha256sum -c -
 less serverbench.py
 python3 -I serverbench.py --help
 ```
@@ -101,7 +101,7 @@ Local tests use 64-byte and 1,200-byte messages for ChaCha20-Poly1305 and connec
 
 ## Server rating
 
-The terminal shows category scores and a weighted total out of 100. JSON saves the mode, formula version, inputs, weights and missing categories under `rating`. Compare runs with matching profiles, locations, probe methods, worker counts, durations and disk sizes. A score of 75 means performance at the reference level on average. These fixed targets are design choices, independent of any fleet percentile.
+The terminal shows a bar and score for each category, then the weighted total out of 100. Bars are green from 75, yellow from 50 and red below 50. JSON saves the mode, formula version, inputs, weights and missing categories under `rating`. Compare runs with matching profiles, locations, probe methods, worker counts, durations and disk sizes. A score of 75 means performance at the reference level on average. These fixed targets are design choices, independent of any fleet percentile.
 
 **Version 2** gives the internet 20% of the regular server score and 40% of the VPN score. The four internet reference values are 100 Mbit/s down, 50 Mbit/s up, 100 ms ping and 5 ms jitter. Each uses the median across successful cities. When available, mean ICMP loss across responding cities contributes a fifth, equally weighted metric. Its score starts at 100 and loses 10 points per percentage point of loss, with a floor of zero.
 
@@ -136,7 +136,7 @@ For throughput, divide the measured median by its reference. For latency, divide
 
 ## What the numbers mean
 
-In an interactive terminal, the current workload and run number update in place. Each section shows the main measurement on the right, with latency percentiles and operation counts below. The layout adapts to narrow terminals. Set `NO_COLOR=1` to disable ANSI styling and live updates. Redirected output is plain text, and `--json -` keeps the display on stderr.
+In an interactive terminal, the current workload and run number update in place. Each result puts its main measurement on the right, with numbers, units and run-to-run variation in aligned columns. Latency percentiles and operation counts appear dimmed on the line below. On narrow terminals, the test details move to that line too. Set `NO_COLOR=1` to disable ANSI styling and live updates. Redirected output is plain text, and `--json -` keeps the display on stderr.
 
 | Suite | Workload | How to read it |
 | --- | --- | --- |
@@ -149,9 +149,11 @@ In an interactive terminal, the current workload and run number update in place.
 | `sqlite` | Indexed lookups and single-row commits with 10,000 rows, 512-byte values, WAL and FULL synchronization | Higher operations/s and lower tail latency are better. Includes Python and SQLite overhead. |
 | `network` | One-byte TCP echo and bulk TCP transfer over IPv4 loopback | Measures the local TCP stack and process overhead. Use a peer to measure the link. |
 
-The console shows the median of each metric across runs. CV is the population standard deviation divided by the mean, displayed as a percentage for the first metric. Large variation warrants another run on a quieter server. Percentiles are computed per sample before taking the median. JSON retains individual runs, minimums, maximums, CV, system inventory and before/after snapshots. Host CPU activity and load can include work outside the current container. Check throttling and CPU steal when comparing machines.
+The console shows the median of each metric across runs. Values from 100 up are whole numbers, and smaller values keep one or two decimals. The ± figure (+/- in plain text) is the CV of the main metric: the population standard deviation divided by the mean, as a percentage. It turns yellow at 10% or more, and such variation warrants another run on a quieter server. Percentiles are computed per sample before taking the median. JSON retains full precision, individual runs, minimums, maximums, CV, system inventory and before/after snapshots. Host CPU activity and load can include work outside the current container. Check throttling and CPU steal when comparing machines.
 
 The header shows uptime, load averages, detected virtualization, swap, available CPU features, CPU frequency when exposed and the TCP congestion control algorithm. Containers can expose host-level information. CPU frequency is a snapshot.
+
+A `NIC` line lists each network card's model, driver, firmware, link speed, MTU and queue count. It also marks the default route, half duplex and any state other than up. A virtual interface, such as a bridge or a container's veth, gets a line only when it carries the default route. Model names come from the pci.ids file that pciutils or hwdata installs. Without it, the line shows the PCI vendor and device IDs. Driver and firmware come from the kernel call behind `ethtool -i`, so ethtool need not be installed. Virtio and other virtual NICs often report no link speed, and the line then omits it. JSON lists every interface except loopback under `system.interfaces`, with the driver version, bus address and PCI ID, but no MAC or IP addresses.
 
 ### Storage limits
 
