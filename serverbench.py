@@ -5,6 +5,7 @@ import argparse
 import ctypes
 import errno
 import hashlib
+import http.client
 import json
 import math
 import mmap
@@ -12,10 +13,12 @@ import os
 import platform
 import random
 import re
+import select
 import shutil
 import signal
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,11 +32,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter as clock
 
-VERSION = "1.2"
+VERSION = "1.3"
 MIB = 1024 ** 2
 SUITES = ("cpu", "memory", "scheduler", "disk", "sqlite", "network")
 # Runs, seconds per timed sample, disk MiB, automatic worker limit.
-PROFILES = {"quick": (1, 1, 64, 2), "standard": (3, 3, 256, 8), "full": (5, 10, 1024, None)}
+PROFILES = {"quick": (1, 1, 64, 2), "standard": (3, 3, 256, 8), "full": (5, 10, 1024, None),
+            "vpn": (2, 2, 64, 2)}
+LOCATIONS = {"Frankfurt": "fra", "New York": "nyc", "Los Angeles": "la"}
+TRANSFER_MIB = {"quick": (4, 2), "standard": (8, 4), "full": (16, 4), "vpn": (4, 2)}
+PROBES = 20
 
 # Weight and 75-point references. Latencies in microseconds are lower-is-better.
 RATING = {
@@ -46,17 +53,33 @@ RATING = {
 }
 
 
-def rate(inputs):
+def rate(inputs, vpn=False, internet=False):
+    categories = {
+        "Crypto": (40, {"chacha_mib_s": 500}),
+        "UDP": (30, {"small_pps": 400000, "large_pps": 350000, "udp_p99_us": 8}),
+        "Loopback": (20, RATING["Loopback"][1]),
+        "Scheduler": (10, RATING["Scheduler"][1]),
+    } if vpn else RATING
+    if internet:
+        weight = 40 if vpn else 20
+        categories = {key: (w * (100 - weight) // 100, refs) for key, (w, refs) in categories.items()}
+        refs = {"download_mbps": 100, "upload_mbps": 50, "ping_ms": 100, "jitter_ms": 5}
+        if "loss_pct" in inputs:
+            refs["loss_pct"] = 0
+        categories["Internet"] = (weight, refs)
     scores = {}
     missing = []
-    for category, (weight, targets) in RATING.items():
+    for category, (weight, targets) in categories.items():
         if not targets.keys() <= inputs.keys():
             missing.append(category)
             continue
         points = []
         for key, target in targets.items():
             value = inputs[key]
-            latency = key.endswith("_us")
+            if key == "loss_pct":
+                points.append(max(0, 100 - 10 * value))
+                continue
+            latency = key.endswith(("_us", "_ms"))
             if value <= 0:
                 points.append(100 if latency else 0)
                 continue
@@ -64,7 +87,8 @@ def rate(inputs):
             points.append(max(0, min(100, 75 + 12.5 * math.log2(ratio))))
         scores[category] = {"score": round(statistics.mean(points), 1), "weight": weight}
     total = sum(item["score"] * item["weight"] for item in scores.values()) / 100
-    return {"version": 1, "overall": None if missing else round(total, 1),
+    return {"version": 2 if internet or vpn else 1, "overall": None if missing else round(total, 1),
+            "mode": "vpn" if vpn else "server", "internet": internet,
             "categories": scores, "missing": missing, "inputs": inputs}
 
 
@@ -75,9 +99,12 @@ def arguments():
   quick          1         1      64 MiB   up to 2
   standard       3         3     256 MiB   up to 8 (default)
   full           5        10    1024 MiB   all available
+  vpn            2         2       none   packet crypto, UDP, TCP and internet
 
 Examples
   python3 serverbench.py --profile quick
+  python3 serverbench.py --profile vpn
+  python3 serverbench.py --only internet
   python3 serverbench.py --disk-dir /mnt/data --json run.json
   python3 serverbench.py --only cpu,memory --workers 16 --runs 5
   python3 serverbench.py --only network --peer 192.0.2.10 --streams 4
@@ -85,13 +112,17 @@ Examples
 Run on an idle server. Tests consume real CPU, memory, I/O and bandwidth.
 Disk and SQLite use private scratch files. Sequential I/O makes one whole
 pass per sample. Random I/O and commits stop at time or operation limits.
-Optional local tools: fio 3, OpenSSL and sysbench. Only --peer sends network
-test traffic off host. Run iperf3 -s on an authorized peer first.
-The overall rating requires all six local suites and direct disk I/O.
+Default profiles contact three public LibreSpeed sites once (18-60 MiB of
+test payload). Use --no-internet to skip them. --peer adds a private iperf3
+test. CPU runs try to install missing sysbench unless --no-install is set.
+VPN mode requires OpenSSL speed for a complete rating. Server mode needs
+direct disk I/O. Use --only for individual suites and category scores.
 JSON includes hardware details and test paths. Use a new filename.""")
     parser.add_argument("--version", action="version", version="ServerBench " + VERSION)
-    parser.add_argument("--profile", choices=PROFILES, default="standard")
-    parser.add_argument("--only", default=",".join(SUITES), help="comma-separated suites: %(default)s")
+    parser.add_argument("-s", "--profile", choices=PROFILES, default="standard")
+    parser.add_argument("--only", help="comma-separated suites: " + ",".join(SUITES + ("internet", "vpn")))
+    parser.add_argument("--no-internet", action="store_true", help="skip public internet tests")
+    parser.add_argument("--no-install", action="store_true", help="never install sysbench")
     parser.add_argument("--runs", type=int, help="repetitions per workload (1-30)")
     parser.add_argument("--seconds", type=int, help="duration of each timed sample (1-300)")
     parser.add_argument("--workers", type=int, help="CPU and memory threads, overriding automatic limits")
@@ -104,9 +135,17 @@ JSON includes hardware details and test paths. Use a new filename.""")
     parser.add_argument("--udp-mbps", type=int, help="also test UDP each way at this many Mbit/s")
     parser.add_argument("--json", metavar="FILE", help="write JSON exclusively to a new file, or - for stdout")
     args = parser.parse_args()
-    args.only = [item.strip() for item in args.only.split(",")]
-    if not set(args.only) <= set(SUITES):
-        parser.error("--only must contain names from " + ", ".join(SUITES))
+    available = SUITES + ("internet", "vpn")
+    if args.only is None:
+        args.only = ["scheduler", "network", "vpn"] if args.profile == "vpn" else list(SUITES)
+        if not args.no_internet:
+            args.only.append("internet")
+    else:
+        args.only = [item.strip() for item in args.only.split(",")]
+        if not set(args.only) <= set(available):
+            parser.error("--only must contain names from " + ", ".join(available))
+        if args.no_internet and "internet" in args.only:
+            parser.error("cannot combine --only internet with --no-internet")
     runs, seconds, size, _ = PROFILES[args.profile]
     for key, default, low, high in [
         ("runs", runs, 1, 30), ("seconds", seconds, 1, 300), ("size_mib", size, 16, 16384),
@@ -319,6 +358,57 @@ def thread_counts(workers):
     return [1, workers] if workers > 1 else [1]
 
 
+def install_sysbench(bench):
+    system_path = "/usr/sbin:/usr/bin:/sbin:/bin"
+    prefix = []
+    if os.geteuid() != 0:
+        sudo = shutil.which("sudo", path=system_path)
+        if not sudo:
+            bench.note("Automatic sysbench installation requires root or non-interactive sudo.")
+            return
+        prefix = [sudo, "-n", "--"]
+    managers = {
+        "apt-get": ["-y", "--no-install-recommends", "--no-remove", "install"],
+        "dnf": ["-y", "install"], "yum": ["-y", "install"],
+        "apk": ["add", "--no-cache"], "pacman": ["-S", "--needed", "--noconfirm"],
+        "zypper": ["--non-interactive", "install", "--no-recommends"],
+    }
+    for manager, options in managers.items():
+        path = shutil.which(manager, path=system_path)
+        if not path:
+            continue
+        bench.info("Setup", f"Installing sysbench with {manager} from configured repositories.")
+
+        def run(args):
+            return subprocess.run(prefix + [path] + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, errors="replace",
+                                  env={**os.environ, "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"})
+
+        try:
+            result = run(options + ["sysbench"])
+            if manager == "apt-get" and result.returncode and any(
+                    s in result.stdout for s in ("Unable to locate", "no installation candidate", "Failed to fetch")):
+                result = run(["update"])
+                if not result.returncode:
+                    result = run(options + ["sysbench"])
+            if result.returncode:
+                reason = result.stdout.strip().splitlines() or [f"exit {result.returncode}"]
+                bench.note("sysbench installation failed. " + reason[-1][:160])
+        except OSError as exc:
+            bench.note(f"Could not run {manager}. {exc}")
+        return
+    bench.note("No supported package manager found for sysbench.")
+
+
+def cipher_speed(cipher, size, seconds):
+    out = command(["openssl", "speed", "-mr", "-elapsed", "-evp", cipher, "-aead",
+                   "-seconds", str(seconds), "-bytes", str(size)], seconds + 15)
+    match = re.search(r"^\+F:\d+:" + re.escape(cipher) + r":([\d.]+)$", out, re.I | re.M)
+    if not match:
+        raise ValueError("unrecognized OpenSSL speed output")
+    return {"MiB/s": float(match[1]) / MIB}
+
+
 def cpu(bench):
     data = random.Random(42).getrandbits(8 * MIB).to_bytes(MIB, "little")
     # Repeat adjacent 8 KiB chunks inside the DEFLATE window.
@@ -336,12 +426,7 @@ def cpu(bench):
     seconds = bench.args.seconds
 
     def aes():
-        out = command(["openssl", "speed", "-mr", "-elapsed", "-evp", "aes-256-gcm", "-aead",
-                       "-seconds", str(seconds), "-bytes", "16384"], seconds + 15)
-        match = re.search(r"^\+F:\d+:AES-256-GCM:([\d.]+)$", out, re.I | re.M)
-        if not match:
-            raise ValueError("unrecognized OpenSSL speed output")
-        return {"MiB/s": float(match[1]) / MIB}
+        return cipher_speed("aes-256-gcm", 16384, seconds)
 
     def primes():
         out = command(["sysbench", "cpu", "--cpu-max-prime=10000", f"--threads={n}",
@@ -657,7 +742,8 @@ def network(bench):
     bulk = bench.test("TCP loopback / bulk", lambda: loopback(args.seconds, True))
     bench.inputs.update(echo_p50_us=echo["p50 us"]["median"], bulk_gbit_s=bulk["Gbit/s"]["median"])
     if not args.peer:
-        bench.note("Local TCP only. Supply --peer HOST to measure an actual network path.")
+        if "internet" not in args.only:
+            bench.note("Local TCP only. Add the internet suite or supply --peer HOST for a real path.")
         return
     if not shutil.which("iperf3"):
         raise RuntimeError("--peer needs iperf3 installed on the client and listening on the peer")
@@ -696,6 +782,190 @@ def network(bench):
             label = "UDP" if udp else "TCP"
             direction = "download" if reverse else "upload"
             bench.test(f"iperf3 {label} {direction}", lambda: transfer(reverse, udp))
+
+
+def udp_echo(size, seconds):
+    payload = os.urandom(size)
+    delays = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client, \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+        for sock in (client, server):
+            sock.bind(("127.0.0.1", 0))
+            sock.settimeout(2)
+        client.connect(server.getsockname())
+        server.connect(client.getsockname())
+        start = clock()
+        while len(delays) < 100000 and clock() - start < seconds:
+            before = clock()
+            client.send(payload)
+            server.send(server.recv(size))
+            if client.recv(size) != payload:
+                raise OSError("UDP echo mismatch")
+            delays.append(clock() - before)
+        pps = 2 * len(delays) / (clock() - start)
+    return {"packets/s": pps, "Mbit/s": pps * size * 8 / 1e6, **latency(delays)}
+
+
+def vpn(bench):
+    for size, key in [(64, "small_pps"), (1200, "large_pps")]:
+        result = bench.test(f"UDP loopback echo / {size} B", lambda: udp_echo(size, bench.args.seconds))
+        bench.inputs[key] = result["packets/s"]["median"]
+        if size == 1200:
+            bench.inputs["udp_p99_us"] = result["p99 us"]["median"]
+    if not shutil.which("openssl"):
+        bench.note("OpenSSL is missing. Packet encryption and the overall VPN rating are unavailable.")
+        return
+    bench.report["openssl"] = command(["openssl", "version"], 5).strip()
+    for size in (64, 1200):
+        result = bench.test(f"ChaCha20-Poly1305 / {size} B",
+                            lambda: cipher_speed("chacha20-poly1305", size, bench.args.seconds))
+        if size == 1200:
+            bench.inputs["chacha_mib_s"] = result["MiB/s"]["median"]
+
+
+def ping_times(address):
+    ipv6 = ":" in address
+    family = socket.AF_INET6 if ipv6 else socket.AF_INET
+    proto = socket.IPPROTO_ICMPV6 if ipv6 else socket.IPPROTO_ICMP
+    sent = {}
+    replies = {}
+    token = os.urandom(16)
+    try:
+        sock = socket.socket(family, socket.SOCK_DGRAM, proto)
+    except PermissionError:
+        # Some systems grant echo privileges only to the installed ping utility.
+        if not shutil.which("ping"):
+            return []
+        try:
+            proc = subprocess.run(["ping", "-n", "-c", str(PROBES), "-i", "0.2", "-w", "7", address],
+                                  capture_output=True, timeout=9, env={**os.environ, "LC_ALL": "C"})
+        except subprocess.TimeoutExpired:
+            return []
+        if f"\n{PROBES} packets transmitted".encode() not in proc.stdout:
+            return []
+        for seq, ms in re.findall(rb"icmp_seq=(\d+).*?time[=<]([\d.]+)\s*ms", proc.stdout):
+            replies.setdefault(int(seq), float(ms))
+        return [replies[i] for i in sorted(replies)][:PROBES]
+    with sock:
+        sock.connect((address, 0))
+        for seq in range(PROBES):
+            packet = struct.pack("!BBHHH", 128 if ipv6 else 8, 0, 0, 0, seq) + token
+            sent[seq] = clock()
+            sock.send(packet)
+            deadline = sent[seq] + (1.5 if seq == PROBES - 1 else 0.2)
+            while len(replies) < PROBES:
+                remaining = deadline - clock()
+                if remaining <= 0 or not select.select([sock], [], [], remaining)[0]:
+                    break
+                data = sock.recv(256)
+                if data[8:] != token or data[0] != (129 if ipv6 else 0):
+                    continue
+                number = int.from_bytes(data[6:8], "big")
+                if number in sent:
+                    replies.setdefault(number, (clock() - sent[number]) * 1000)
+    return [replies[i] for i in sorted(replies)]
+
+
+def https_transfer(conn, down=0, payload=None):
+    path = "/backend/garbage.php?ckSize=" + str(down) if down else "/backend/empty.php"
+    if conn.sock is None:
+        conn.connect()
+    start = clock()
+    conn.request("POST" if payload is not None else "GET", path, body=payload,
+                 headers={"Content-Type": "application/octet-stream", "Cache-Control": "no-cache"})
+    with conn.getresponse() as response:
+        if response.status != 200:
+            raise OSError(f"HTTP {response.status}")
+        if down and response.headers.get_content_type() != "application/octet-stream":
+            raise ValueError("unexpected speed test content type")
+        expected = down * MIB
+        received = 0
+        while received <= expected:
+            if clock() - start > 30:
+                raise TimeoutError("transfer exceeded 30 seconds")
+            chunk = response.read1(min(65536, expected + 1 - received))
+            if not chunk:
+                break
+            received += len(chunk)
+        if received != expected:
+            raise ValueError(f"expected {expected} bytes, got {received}")
+    return clock() - start
+
+
+def connection_stats(sock):
+    if sock is None:
+        return {}
+    try:
+        info = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+    except OSError:
+        return {}
+    if len(info) != 104:
+        return {}
+    # Linux struct tcp_info exposes tcpi_pmtu and tcpi_total_retrans at bytes 60 and 100.
+    mtu, retransmits = struct.unpack_from("=I36xI", info, 60)
+    return {"path_mtu": mtu, "tcp_retransmits": retransmits}
+
+
+def internet_site(host, down, upload):
+    with closing(http.client.HTTPSConnection(host, timeout=12)) as conn:
+        try:
+            conn.connect()
+        except (socket.timeout, socket.gaierror, ConnectionError):
+            conn.close()
+            conn.connect()
+        address = conn.sock.getpeername()[0]
+        try:
+            samples = ping_times(address)
+        except OSError:
+            samples = []
+        received = len(samples)
+        # Silence may mean ICMP filtering, so keep unknown packet loss out of the score.
+        if received < 2:
+            samples = [https_transfer(conn) * 1000 for _ in range(6)]
+        jitter = statistics.mean(abs(b - a) for a, b in zip(samples, samples[1:]))
+        download_time = https_transfer(conn, down=down)
+        upload_time = https_transfer(conn, payload=upload)
+        tcp = connection_stats(conn.sock)
+    return {"download_mbps": down * MIB * 8 / download_time / 1e6,
+            "upload_mbps": len(upload) * 8 / upload_time / 1e6,
+            "ping_ms": statistics.median(samples), "jitter_ms": jitter,
+            "method": "ICMP" if received >= 2 else "HTTPS", "icmp_replies": received,
+            "loss_pct": 100 * (PROBES - received) / PROBES if received else None, **tcp}
+
+
+def internet(bench):
+    down, up = TRANSFER_MIB[bench.args.profile]
+    upload = os.urandom(up * MIB)
+    sites = {}
+    bench.report["internet"] = {"download_mib": down, "upload_mib": up, "icmp_probes": PROBES, "locations": sites}
+    complete = []
+    for city, code in LOCATIONS.items():
+        host = f"{code}.speedtest.clouvider.net"
+        bench.info("Testing", f"{city}  /  {host}")
+        try:
+            row = internet_site(host, down, upload)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            sites[city] = {"host": host, "error": str(exc)}
+            bench.note(f"{city} unavailable. {exc}")
+            continue
+        sites[city] = {"host": host, **row}
+        complete.append(row)
+        bench.pair(city, f"Down {row['download_mbps']:.2f}  /  Up {row['upload_mbps']:.2f} Mbit/s")
+        loss = "loss N/A" if row["loss_pct"] is None else f"loss {row['loss_pct']:.1f}%"
+        bench.info(row["method"], bench.sep.join([f"ping {row['ping_ms']:.2f} ms",
+                                                f"jitter {row['jitter_ms']:.2f} ms", loss]))
+        if "path_mtu" in row:
+            bench.info("TCP", bench.sep.join([f"path MTU {row['path_mtu']} B",
+                                              count(row["tcp_retransmits"], "retransmit")]))
+    if any(row["method"] == "HTTPS" for row in complete):
+        bench.note("Insufficient ICMP replies on some paths. HTTPS measures application latency. Unknown loss is excluded.")
+    if len(complete) < 2:
+        raise RuntimeError("the internet rating needs at least two successful locations")
+    for key in ("download_mbps", "upload_mbps", "ping_ms", "jitter_ms"):
+        bench.inputs[key] = statistics.median(row[key] for row in complete)
+    losses = [row["loss_pct"] for row in complete if row["loss_pct"] is not None]
+    if losses:
+        bench.inputs["loss_pct"] = statistics.mean(losses)
 
 
 def count(n, label):
@@ -831,9 +1101,10 @@ class Benchmark:
         return summary
 
     def show_rating(self):
-        rating = self.report["rating"] = rate(self.inputs)
+        is_vpn = self.args.profile == "vpn" or "vpn" in self.args.only
+        rating = self.report["rating"] = rate(self.inputs, is_vpn, "internet" in self.args.only)
         self.show()
-        self.rule("SERVER RATING")
+        self.rule("VPN RATING" if is_vpn else "SERVER RATING")
         for label, item in rating["categories"].items():
             score = item["score"]
             width = max(0, min(self.width - 30, 40))
@@ -845,12 +1116,16 @@ class Benchmark:
             if self.report.get("storage", {}).get("direct_requested") is False:
                 self.info("Disk", "Buffered results are excluded from the rating.")
         else:
-            self.pair("ServerBench rating", f"{rating['overall']:.1f} / 100", "1")
-            self.info("Scale", "Fixed local targets. Compare matching profiles and worker counts.")
+            label = "VPN rating" if is_vpn else "ServerBench rating"
+            self.pair(label if rating["internet"] else label + " (local)", f"{rating['overall']:.1f} / 100", "1")
+            self.info("Scale", "Compare matching profiles, locations and probe methods.")
 
     def run(self):
-        start = clock()
         args = self.args
+        if "cpu" in args.only and not args.no_install and not shutil.which("sysbench"):
+            install_sysbench(self)
+            self.report["before"] = snapshot()
+        start = clock()
         info = self.report["system"]
         self.show()
         logo = "▂▄▆█  " if self.unicode else ""
@@ -873,6 +1148,9 @@ class Benchmark:
         self.info("Load", "  ".join(f"{n:.2f}" for n in self.report["before"]["load_average"]) + "  (1 / 5 / 15 min)")
         if info["tcp_congestion_control"]:
             self.info("TCP", info["tcp_congestion_control"] + " congestion control")
+        if "internet" in args.only:
+            budget = sum(TRANSFER_MIB[args.profile]) * len(LOCATIONS)
+            self.info("Internet", f"{len(LOCATIONS)} public locations, {budget} MiB test payload total")
         quota = info["quota_cpus"] or "unknown/unlimited"
         self.info("CPU", self.sep.join([count(info["affinity_cpus"], "CPU") + " allowed", f"quota {quota}"]))
         limit = f"{info['memory_limit_mib']:,} MiB" if info["memory_limit_mib"] is not None else "unknown/unlimited"
@@ -889,7 +1167,8 @@ class Benchmark:
         section = 0
         try:
             for name, run in [("cpu", cpu), ("memory", memory), ("scheduler", scheduler),
-                              ("disk", disk), ("sqlite", sqlite), ("network", network)]:
+                              ("disk", disk), ("sqlite", sqlite), ("network", network),
+                              ("vpn", vpn), ("internet", internet)]:
                 if name not in args.only:
                     continue
                 section += 1
@@ -909,6 +1188,7 @@ class Benchmark:
         self.report["elapsed_seconds"] = clock() - start
         activity = self.report["activity"]
         completed = sum("summary" in item for item in self.report["tests"].values())
+        completed += sum("download_mbps" in site for site in self.report.get("internet", {}).get("locations", {}).values())
         self.show_rating()
         self.show()
         self.rule()
