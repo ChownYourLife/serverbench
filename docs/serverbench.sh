@@ -12,8 +12,8 @@ main() {
         quick|standard|full) profile=$1; shift ;;
     esac
 
-    local url='https://raw.githubusercontent.com/ChownYourLife/serverbench/34117524e95a2cd02990325f3e248edb728d954d/serverbench.py'
-    local digest='e69bf654abf0a815e6704832c09764a7d1b6c1a6bf5bcd98e0563a45a7f80c4b'
+    local url='https://raw.githubusercontent.com/ChownYourLife/serverbench/631bafd4972cc2dfc6c1c2a7584314962491aee2/serverbench.py'
+    local digest='2ce53e75968d7163bf32bd6284fc872187a3e15dd8ff144e34a2de5361840513'
     script=$(mktemp)
     trap 'rm -f -- "$script"' EXIT
     curl -qfsSL --proto '=https' --max-time 45 --retry 2 "$url" -o "$script"

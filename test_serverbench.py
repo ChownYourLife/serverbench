@@ -19,6 +19,20 @@ def run_cli(*args):
 
 
 class ServerBenchTests(unittest.TestCase):
+    def test_rating_scale_and_missing_data(self):
+        baseline = {k: v for _, refs in bench.RATING.values() for k, v in refs.items()}
+        self.assertEqual(bench.rate(baseline)["overall"], 75)
+        for factor, expected in [(2, 87.5), (8, 100), (1 / 128, 0)]:
+            inputs = {k: v / factor if k.endswith("_us") else v * factor for k, v in baseline.items()}
+            self.assertEqual(bench.rate(inputs)["overall"], expected)
+        baseline["wake_p95_us"] = 0
+        self.assertEqual(bench.rate(baseline)["categories"]["Scheduler"]["score"], 87.5)
+        del baseline["sync_iops"]
+        partial = bench.rate(baseline)
+        self.assertIsNone(partial["overall"])
+        self.assertEqual(partial["missing"], ["Disk"])
+        self.assertNotIn("Disk", partial["categories"])
+
     def test_terminal_display_preserves_report(self):
         terminal = io.StringIO()
         terminal.isatty = lambda: True
@@ -50,7 +64,10 @@ class ServerBenchTests(unittest.TestCase):
                      "--runs", "1", "--json", "-"],
                     input=launcher, text=True, capture_output=True, env=env, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout)["settings"]["profile"], profile)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["settings"]["profile"], profile)
+                self.assertIn("Scheduler", report["rating"]["categories"])
+                self.assertIsNone(report["rating"]["overall"])
             env["PAYLOAD"] = str(curl)
             result = subprocess.run(["bash"], input=launcher, text=True, capture_output=True,
                                     env=env, timeout=10)
@@ -80,7 +97,7 @@ class ServerBenchTests(unittest.TestCase):
 
     def test_invalid_args(self):
         for args in [("--runs", "0"), ("--size-mib", "1"), ("--only", "invalid"),
-                     ("--udp-mbps", "10"), ("--only", "cpu", "--peer", "example.org")]:
+                     ("--udp-mbps", "10"), ("--ip-version", "6"), ("--only", "cpu", "--peer", "example.org")]:
             self.assertEqual(run_cli(*args).returncode, 2)
 
     def test_report_and_cleanup(self):
@@ -95,6 +112,13 @@ class ServerBenchTests(unittest.TestCase):
             data = json.loads(report.read_text())
             self.assertIn("direct_requested", data["storage"])
             self.assertIn("sqlite", data["storage"])
+            self.assertIn("SQLite", data["rating"]["categories"])
+            self.assertEqual("Disk" in data["rating"]["categories"], data["storage"]["direct_requested"])
+            if "fio" in data["storage"]:
+                mixed = [t for name, t in data["tests"].items() if name.startswith("fio ")]
+                self.assertEqual(len(mixed), 4)
+                for test in mixed:
+                    self.assertIn("write MiB/s", test["summary"])
             self.assertGreaterEqual(len(data["tests"]), 7)
             for test in data["tests"].values():
                 self.assertEqual(len(test["samples"]), 1)
@@ -115,6 +139,8 @@ class ServerBenchTests(unittest.TestCase):
         self.assertTrue(all(len(line) <= 44 for line in result.stderr.splitlines()))
         data = json.loads(result.stdout)
         self.assertIn("disk", data["errors"])
+        self.assertIsNone(data["rating"]["overall"])
+        self.assertIn("Loopback", data["rating"]["categories"])
         self.assertGreater(data["tests"]["TCP loopback / bulk"]["summary"]["Gbit/s"]["median"], 0)
 
 
