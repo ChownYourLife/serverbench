@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""ServerBench | Linux server benchmarks with no required third-party packages."""
+
+import argparse
+import ctypes
+import errno
+import hashlib
+import json
+import math
+import mmap
+import os
+import platform
+import random
+import re
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from time import perf_counter as clock
+
+VERSION = "1.0"
+MIB = 1024 ** 2
+SUITES = ("cpu", "memory", "scheduler", "disk", "sqlite", "network")
+# Runs, seconds per timed sample, disk MiB, automatic worker limit.
+PROFILES = {"quick": (1, 1, 64, 2), "standard": (3, 3, 256, 8), "full": (5, 10, 1024, None)}
+
+
+def arguments():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Profiles      Runs   Seconds   File size   Automatic CPU workers
+  quick          1         1      64 MiB   up to 2
+  standard       3         3     256 MiB   up to 8 (default)
+  full           5        10    1024 MiB   all available
+
+Examples
+  python3 serverbench.py --profile quick
+  python3 serverbench.py --disk-dir /mnt/data --json run.json
+  python3 serverbench.py --only cpu,memory --workers 16 --runs 5
+  python3 serverbench.py --only network --peer 192.0.2.10 --streams 4
+
+Run on an idle server. Tests consume real CPU, memory, I/O and bandwidth.
+Disk and SQLite use private scratch files. Sequential I/O makes one whole
+pass per sample. Random I/O and commits stop at time or operation limits.
+If installed, fio 3 adds a direct, mixed QD32 workload. Only --peer sends
+network test traffic off host. Run iperf3 -s on an authorized peer first.
+JSON includes hardware details and test paths. Use a new filename.""")
+    parser.add_argument("--version", action="version", version="ServerBench " + VERSION)
+    parser.add_argument("--profile", choices=PROFILES, default="standard")
+    parser.add_argument("--only", default=",".join(SUITES), help="comma-separated suites: %(default)s")
+    parser.add_argument("--runs", type=int, help="repetitions per workload (1-30)")
+    parser.add_argument("--seconds", type=int, help="duration of each timed sample (1-300)")
+    parser.add_argument("--workers", type=int, help="CPU and memory threads, overriding automatic limits")
+    parser.add_argument("--disk-dir", type=Path, default=Path("."), help="existing test directory (default: current)")
+    parser.add_argument("--size-mib", type=int, help="disk test file size in MiB (16-16384)")
+    parser.add_argument("--peer", help="authorized iperf3 host for TCP upload and download")
+    parser.add_argument("--port", type=int, default=5201, help="iperf3 server port (default: 5201)")
+    parser.add_argument("--streams", type=int, default=1, help="parallel TCP streams (1-32)")
+    parser.add_argument("--udp-mbps", type=int, help="also test UDP each way at this many Mbit/s")
+    parser.add_argument("--json", metavar="FILE", help="write JSON exclusively to a new file, or - for stdout")
+    args = parser.parse_args()
+    args.only = [item.strip() for item in args.only.split(",")]
+    if not set(args.only) <= set(SUITES):
+        parser.error("--only must contain names from " + ", ".join(SUITES))
+    runs, seconds, size, _ = PROFILES[args.profile]
+    for key, default, low, high in [
+        ("runs", runs, 1, 30), ("seconds", seconds, 1, 300), ("size_mib", size, 16, 16384),
+        ("port", 5201, 1, 65535), ("streams", 1, 1, 32),
+        ("workers", None, 1, 4096), ("udp_mbps", None, 1, 100000),
+    ]:
+        value = getattr(args, key)
+        if value is None:
+            setattr(args, key, default)
+        elif not low <= value <= high:
+            parser.error("--%s must be between %d and %d" % (key.replace("_", "-"), low, high))
+    if args.peer is not None:
+        if "network" not in args.only or not re.fullmatch(r"[a-zA-Z0-9_:][a-zA-Z0-9_:%.-]*", args.peer):
+            parser.error("--peer requires the network suite and a hostname or IP address")
+    elif args.udp_mbps or args.port != 5201 or args.streams != 1:
+        parser.error("--port, --streams and --udp-mbps require --peer")
+    if args.json is not None and not args.json:
+        parser.error("--json requires a filename or -")
+    if not sys.platform.startswith("linux") or sys.version_info < (3, 8):
+        parser.error("Linux and Python 3.8+ are required")
+    return args
+
+
+def read(path):
+    try:
+        return Path(path).read_text(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def counters(path):
+    result = {}
+    for line in read(path).splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[1].isdigit():
+            result[fields[0].rstrip(":")] = int(fields[1])
+    return result
+
+
+def cgroup_dirs(controller):
+    root = Path("/sys/fs/cgroup")
+    for line in read("/proc/self/cgroup").splitlines():
+        _, names, group = line.split(":", 2)
+        if names and controller not in names.split(","):
+            continue
+        bases = [root / names, root / controller] if names else [root]
+        for base in bases:
+            if not base.is_dir():
+                continue
+            path = base / group.lstrip("/")
+            if ".." in path.parts or not path.is_dir():
+                path = base
+            while True:
+                yield path
+                if path == base:
+                    break
+                path = path.parent
+
+
+def limits():
+    quotas = []
+    for path in cgroup_dirs("cpu"):
+        fields = read(path / "cpu.max").split()
+        if not fields:
+            fields = [read(path / ("cpu.cfs_" + key + "_us")) for key in ("quota", "period")]
+        if len(fields) == 2 and all(x.isdigit() and int(x) > 0 for x in fields):
+            quotas.append(int(fields[0]) / int(fields[1]))
+    mem = counters("/proc/meminfo")
+    available = mem.get("MemAvailable", mem.get("MemFree", 0)) * 1024
+    caps = []
+    for path in cgroup_dirs("memory"):
+        cap = read(path / "memory.max") or read(path / "memory.limit_in_bytes")
+        used = read(path / "memory.current") or read(path / "memory.usage_in_bytes")
+        if cap.isdigit() and int(cap) < 2 ** 60 and used.isdigit():
+            caps.append(int(cap))
+            stats = counters(path / "memory.stat")
+            reclaimable = stats.get("total_inactive_file", stats.get("inactive_file", 0))
+            available = min(available, max(0, int(cap) - max(0, int(used) - reclaimable)))
+    return {
+        "affinity_cpus": len(os.sched_getaffinity(0)), "quota_cpus": min(quotas, default=None),
+        "memory_limit_mib": min(caps) // MIB if caps else None,
+        "available_mib": available // MIB, "ram_mib": mem.get("MemTotal", 0) // 1024,
+        "swap_mib": mem.get("SwapTotal", 0) // 1024,
+    }
+
+
+def inventory():
+    release = dict(line.split("=", 1) for line in read("/etc/os-release").splitlines() if "=" in line)
+    info = {}
+    for line in read("/proc/cpuinfo").split("\n\n")[0].splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            info[key.strip()] = value.strip()
+    flags = (info.get("flags") or info.get("Features", "")).split()
+    model = info.get("model name") or info.get("cpu model") or info.get("Processor")
+    if not model and "CPU part" in info:
+        model = "%s implementer %s part %s" % (platform.machine(), info.get("CPU implementer"), info["CPU part"])
+    cpu = Path("/sys/devices/system/cpu")
+    topology = {(read(p / "physical_package_id"), read(p / "core_id"))
+                for p in cpu.glob("cpu[0-9]*/topology") if (p / "core_id").exists()}
+    disks = {}
+    for path in sorted(Path("/sys/block").glob("*")):
+        if path.name.startswith(("loop", "ram", "zram")):
+            continue
+        sectors = read(path / "size")
+        if sectors.isdigit() and int(sectors):
+            disks[path.name] = {"size_gib": round(int(sectors) / 2 ** 21, 2),
+                                "model": read(path / "device/model"),
+                                "rotational": read(path / "queue/rotational")}
+    interfaces = {}
+    for path in sorted(Path("/sys/class/net").glob("*")):
+        if path.name != "lo":
+            interfaces[path.name] = {"state": read(path / "operstate"), "mtu": read(path / "mtu"),
+                                     "speed_mbps": read(path / "speed")}
+    return {
+        "os": release.get("PRETTY_NAME", "Linux").strip('"'), "kernel": platform.release(),
+        "arch": platform.machine(), "python": platform.python_version(), "zlib": zlib.ZLIB_RUNTIME_VERSION,
+        "cpu": model or platform.machine(), "logical_cpus": os.cpu_count(),
+        "physical_cores": len(topology) or None, "sockets": len({k for k, _ in topology}) or None,
+        "numa_nodes": read("/sys/devices/system/node/online"),
+        "governor": read(cpu / "cpu0/cpufreq/scaling_governor"), "hypervisor_flag": "hypervisor" in flags,
+        "cpu_features": sorted(set(flags) & {"aes", "sha_ni", "sha2", "avx", "avx2", "avx512f", "asimd", "sve"}),
+        "system_model": read("/sys/class/dmi/id/product_name"), "page_bytes": os.sysconf("SC_PAGE_SIZE"),
+        "devices": disks, "interfaces": interfaces, **limits(),
+    }
+
+
+def snapshot():
+    cpu = read("/proc/stat").splitlines()
+    ticks = [int(x) for x in cpu[0].split()[1:9]] if cpu and cpu[0].startswith("cpu ") else []
+    temps = []
+    for sensor in Path("/sys/class/thermal").glob("thermal_zone*/temp"):
+        value = read(sensor)
+        if value.isdigit() and 0 < int(value) < 150000:
+            temps.append(int(value) / 1000)
+    stats = next((p / "cpu.stat" for p in cgroup_dirs("cpu") if (p / "cpu.stat").exists()), None)
+    return {
+        "load_average": list(os.getloadavg()), "host_cpu_ticks": ticks,
+        "available_mib": limits()["available_mib"], "max_thermal_zone_c": max(temps, default=None),
+        "cgroup_cpu": counters(stats) if stats else {},
+    }
+
+
+def cpu_activity(start, end):
+    ticks = [b - a for a, b in zip(start["host_cpu_ticks"], end["host_cpu_ticks"])]
+    result = {}
+    if len(ticks) == 8 and sum(ticks) > 0:
+        for name, value in [("busy", sum(ticks[:3]) + ticks[5] + ticks[6]), ("iowait", ticks[4]), ("steal", ticks[7])]:
+            result["host_" + name + "_pct"] = round(value * 100 / sum(ticks), 2)
+    for name in ("nr_throttled", "throttled_usec", "throttled_time"):
+        if name in start["cgroup_cpu"] and name in end["cgroup_cpu"]:
+            result[name] = end["cgroup_cpu"][name] - start["cgroup_cpu"][name]
+    return result
+
+
+def latency(samples):
+    ordered = sorted(samples)
+    return {"p%d us" % p: ordered[math.ceil(len(ordered) * p / 100) - 1] * 1e6 for p in (50, 95, 99)}
+
+
+def bandwidth(operation, size, workers, seconds):
+    start = None
+
+    def begin():
+        nonlocal start
+        start = clock()
+
+    gate = threading.Barrier(workers, action=begin)
+    stop = threading.Event()
+
+    def worker(index):
+        try:
+            run = operation(index)
+            run()
+            gate.wait(timeout=30)
+            count = 0
+            while not stop.is_set() and clock() < start + seconds:
+                run()
+                count += 1
+            return count, clock()
+        except BaseException:
+            gate.abort()
+            raise
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            results = list(pool.map(worker, range(workers)))
+        finally:
+            stop.set()
+            gate.abort()
+    elapsed = max(end for _, end in results) - start
+    return {"MiB/s": sum(n for n, _ in results) * size / MIB / elapsed}
+
+
+def thread_counts(workers):
+    return [1, workers] if workers > 1 else [1]
+
+
+def cpu(bench):
+    data = random.Random(42).getrandbits(8 * MIB).to_bytes(MIB, "little")
+    # Repeat adjacent 8 KiB chunks inside the DEFLATE window.
+    mixed = b"".join(data[i:i + 8192] * 2 for i in range(0, MIB // 2, 8192))
+    for title, op in [("SHA-256", lambda: hashlib.sha256(data).digest()),
+                      ("DEFLATE level 6", lambda: zlib.compress(mixed, 6))]:
+        for n in thread_counts(bench.args.workers):
+            bench.test(f"{title} / {n} thread(s)", lambda: bandwidth(
+                lambda i: op, MIB, n, bench.args.seconds))
+
+
+def memory(bench):
+    budget = min(limits()["available_mib"] // 4, 1024 if bench.args.profile == "full" else 256)
+    if budget < 4:
+        raise RuntimeError("insufficient free memory for the copy test")
+    for n in thread_counts(min(bench.args.workers, budget // 2)):
+        size = min(128, budget // (2 * n)) * MIB
+        src = ctypes.create_string_buffer(size * n)
+        dst = ctypes.create_string_buffer(size * n)
+        ctypes.memset(src, 0x55, size * n)
+        for action in ("copy", "fill"):
+            def operation(i):
+                target = ctypes.addressof(dst) + i * size
+                source = ctypes.addressof(src) + i * size
+                if action == "copy":
+                    return lambda: ctypes.memmove(target, source, size)
+                return lambda: ctypes.memset(target, 0xaa, size)
+            bench.test(f"RAM {action} / {n} thread(s) / {size // MIB} MiB each",
+                       lambda: bandwidth(operation, size, n, bench.args.seconds))
+        del src, dst
+
+
+def scheduler(bench):
+    def wakeups():
+        delays = []
+        end = clock() + bench.args.seconds
+        while clock() < end:
+            start = clock()
+            time.sleep(0.001)
+            delays.append(max(0, clock() - start - 0.001))
+        return {**latency(delays), "max us": max(delays) * 1e6, "wakeups": len(delays)}
+
+    bench.test("1 ms sleep overshoot", wakeups)
+
+
+def scratch(bench, size):
+    directory = bench.args.disk_dir.resolve(strict=True)
+    if not directory.is_dir():
+        raise ValueError("--disk-dir must point to a directory")
+    total, _, free = shutil.disk_usage(directory)
+    if free - size < max(128 * MIB, min(total // 20, 2 * 1024 * MIB)):
+        raise RuntimeError("not enough disk space including the free-space reserve")
+    device = directory.stat().st_dev
+    dev = f"{os.major(device)}:{os.minor(device)}"
+    fs = next((line.split(" - ", 1)[1].split()[0] for line in read("/proc/self/mountinfo").splitlines()
+               if line.split()[2] == dev and " - " in line), "unknown")
+    if fs in ("tmpfs", "ramfs"):
+        raise RuntimeError("memory-backed filesystem, choose a disk with --disk-dir")
+    if "storage" not in bench.report:
+        bench.report["storage"] = {"directory": str(directory), "filesystem": fs,
+                                   "device": dev, "free_mib": free // MIB}
+        bench.show(f"  {directory}  |  {fs}  |  {free // MIB:,} MiB free")
+    return tempfile.TemporaryDirectory(prefix="serverbench-", dir=directory)
+
+
+def open_data(path, block, bench):
+    path.touch(mode=0o600, exist_ok=False)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_DIRECT)
+        try:
+            with memoryview(block)[:4096] as probe:
+                if os.pwrite(fd, probe, 0) != len(probe):
+                    raise OSError("short direct I/O probe")
+        except BaseException:
+            os.close(fd)
+            raise
+        bench.report["storage"]["direct_requested"] = True
+        return fd
+    except OSError as error:
+        if error.errno not in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+        bench.report["storage"]["direct_requested"] = False
+        bench.note("Direct I/O unavailable. Buffered reads may include page cache.")
+        return os.open(path, os.O_RDWR)
+
+
+def disk(bench):
+    size = bench.args.size_mib * MIB
+    with scratch(bench, size) as folder, mmap.mmap(-1, MIB) as buffer:
+        buffer[:] = os.urandom(MIB)
+        fd = open_data(Path(folder) / "data", buffer, bench)
+        direct = bench.report["storage"]["direct_requested"]
+        mode = "direct" if direct else "buffered"
+
+        def sequential(write):
+            if not write and not direct and hasattr(os, "posix_fadvise"):
+                os.posix_fadvise(fd, 0, size, os.POSIX_FADV_DONTNEED)
+            start = clock()
+            for offset in range(0, size, MIB):
+                if write:
+                    # Vary each 4 KiB sector so deduplication cannot collapse repeated MiB blocks.
+                    for i, byte in enumerate(os.urandom(4)):
+                        buffer[i::4096] = bytes([byte]) * (MIB // 4096)
+                    count = os.pwrite(fd, buffer, offset)
+                else:
+                    count = os.preadv(fd, [buffer], offset)
+                if count != MIB:
+                    raise OSError("short sequential I/O")
+            if write:
+                os.fdatasync(fd)
+            elapsed = clock() - start
+            return {"MiB/s": size / MIB / elapsed, "seconds": elapsed}
+
+        def random_io(write, sync):
+            rng = random.Random(42)
+            delays = []
+            cap = min(size // 4096, 4096 if sync else 65536)
+            with memoryview(buffer)[:4096] as block:
+                start = clock()
+                while len(delays) < cap and clock() - start < bench.args.seconds:
+                    offset = rng.randrange(size // 4096) * 4096
+                    if write:
+                        block[:8] = os.urandom(8)
+                    before = clock()
+                    count = os.pwrite(fd, block, offset) if write else os.preadv(fd, [block], offset)
+                    if count != 4096:
+                        raise OSError("short random I/O")
+                    if sync:
+                        os.fdatasync(fd)
+                    delays.append(clock() - before)
+                elapsed = clock() - start
+            if write and not sync:
+                os.fdatasync(fd)
+            return {"IOPS": len(delays) / elapsed, **latency(delays), "operations": len(delays)}
+
+        try:
+            bench.test(f"Sequential write + flush / 1 MiB / {mode}", lambda: sequential(True))
+            bench.test(f"Sequential read / 1 MiB / {mode}", lambda: sequential(False))
+            bench.test(f"Random read / 4 KiB QD1 / {mode}", lambda: random_io(False, False))
+            bench.test(f"Random write / 4 KiB QD1 / {mode}", lambda: random_io(True, False))
+            bench.test(f"Random write + fdatasync / 4 KiB QD1 / {mode}", lambda: random_io(True, True))
+        finally:
+            os.close(fd)
+        if direct:
+            fio_mixed(bench, folder, size)
+
+
+def command(argv, timeout, cwd=None):
+    proc = subprocess.run(argv, capture_output=True, timeout=timeout, text=True, cwd=cwd,
+                          errors="replace", env={**os.environ, "LC_ALL": "C"})
+    if proc.returncode:
+        reason = proc.stderr or proc.stdout
+        if argv[0] == "iperf3" and proc.stdout.startswith("{"):
+            reason = json.loads(proc.stdout).get("error") or reason
+        raise RuntimeError(f"{argv[0]} exited {proc.returncode}: {reason.strip()[:300]}")
+    return proc.stdout
+
+
+def fio_mixed(bench, folder, size):
+    if not shutil.which("fio") or not (version := command(["fio", "--version"], 10).strip()).startswith("fio-3."):
+        bench.note("Optional QD32 workload skipped. Install fio 3 to enable it.")
+        return
+    bench.report["storage"]["fio"] = version
+
+    def sample():
+        args = ["fio", "--name=mix", "--filename=data", "--allow_file_create=0", "--ioengine=libaio",
+                "--direct=1", "--iodepth=32", "--bs=4096", "--rw=randrw", "--rwmixread=70",
+                "--refill_buffers=1", "--end_fsync=1", "--eta=never", "--output-format=json",
+                f"--size={size}", f"--runtime={bench.args.seconds}"]
+        job = json.loads(command(args, bench.args.seconds + 60, cwd=folder))["jobs"][0]
+        if job["error"]:
+            raise RuntimeError("fio error %s" % job["error"])
+        result = {}
+        for op in ("read", "write"):
+            stats = job[op]
+            result[op + " IOPS"] = stats["iops"]
+            if stats["total_ios"]:
+                result[op + " p99 us"] = stats["clat_ns"]["percentile"]["99.000000"] / 1000
+        return result
+
+    bench.test("fio 70% read / 30% write / 4 KiB QD32", sample)
+
+
+def sqlite(bench):
+    import sqlite3
+
+    with scratch(bench, 32 * MIB) as folder, closing(sqlite3.connect(os.path.join(folder, "bench.db"))) as db:
+        if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+            raise RuntimeError("SQLite WAL mode unavailable")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v BLOB)")
+        db.executemany("INSERT INTO kv VALUES (?, randomblob(512))", ((i,) for i in range(10000)))
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        bench.report["storage"]["sqlite"] = sqlite3.sqlite_version
+
+        def queries(write):
+            rng = random.Random(42)
+            delays = []
+            start = clock()
+            cap = 2048 if write else 100000
+            while len(delays) < cap and clock() - start < bench.args.seconds:
+                key = (rng.randrange(10000),)
+                before = clock()
+                if write:
+                    db.execute("UPDATE kv SET v=randomblob(512) WHERE k=?", key)
+                    db.commit()
+                else:
+                    db.execute("SELECT v FROM kv WHERE k=?", key).fetchone()
+                delays.append(clock() - before)
+            elapsed = clock() - start
+            return {"ops/s": len(delays) / elapsed, **latency(delays), "operations": len(delays)}
+
+        bench.test("SQLite indexed lookup / 512 B", lambda: queries(False))
+        bench.test("SQLite update + commit / WAL FULL", lambda: queries(True))
+
+
+def loopback(seconds, bulk):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(5)
+        with socket.create_connection(listener.getsockname(), timeout=5) as client:
+            conn, peer = listener.accept()
+            with conn:
+                if peer != client.getsockname():
+                    raise RuntimeError("unexpected loopback connection")
+                for sock in (client, conn):
+                    sock.settimeout(5)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if not bulk:
+                    delays = []
+                    end = clock() + seconds
+                    while len(delays) < 100000 and clock() < end:
+                        start = clock()
+                        client.sendall(b"x")
+                        conn.sendall(conn.recv(1))
+                        if client.recv(1) != b"x":
+                            raise OSError("loopback connection closed")
+                        delays.append(clock() - start)
+                    return {**latency(delays), "round trips": len(delays)}
+
+                def receive():
+                    count = 0
+                    buffer = bytearray(256 * 1024)
+                    while True:
+                        n = conn.recv_into(buffer)
+                        if not n:
+                            return count
+                        count += n
+
+                block = os.urandom(256 * 1024)
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    received = pool.submit(receive)
+                    start = clock()
+                    try:
+                        while clock() - start < seconds:
+                            client.sendall(block)
+                    finally:
+                        client.shutdown(socket.SHUT_WR)
+                    count = received.result()
+                    return {"Gbit/s": count * 8 / 1e9 / (clock() - start)}
+
+
+def network(bench):
+    args = bench.args
+    bench.test("TCP loopback / 1 byte echo", lambda: loopback(args.seconds, False))
+    bench.test("TCP loopback / bulk", lambda: loopback(args.seconds, True))
+    if not args.peer:
+        bench.note("Local TCP only. Supply --peer HOST to measure an actual network path.")
+        return
+    if not shutil.which("iperf3"):
+        raise RuntimeError("--peer needs iperf3 installed on the client and listening on the peer")
+    bench.report["iperf3"] = command(["iperf3", "--version"], 5).splitlines()[0]
+
+    def transfer(reverse, udp):
+        # Allow a single-session peer to release its previous control connection.
+        time.sleep(0.5)
+        cmd = ["iperf3", "-c", args.peer, "-p", str(args.port), "-t", str(args.seconds), "-J"]
+        if reverse:
+            cmd.append("-R")
+        if udp:
+            cmd.extend(["-u", "-b", f"{args.udp_mbps}M"])
+        else:
+            cmd.extend(["-P", str(args.streams)])
+        report = json.loads(command(cmd, args.seconds + 25))
+        if "error" in report:
+            raise RuntimeError(report["error"])
+        end = report["end"]
+        if udp:
+            receiver = end.get("sum_received") or end["sum"]
+            return {"Mbit/s": receiver["bits_per_second"] / 1e6,
+                    "jitter ms": receiver["jitter_ms"], "loss %": receiver["lost_percent"]}
+        result = {"Mbit/s": end["sum_received"]["bits_per_second"] / 1e6}
+        rtts = [s["sender"]["mean_rtt"] for s in end.get("streams", []) if s.get("sender", {}).get("mean_rtt")]
+        if rtts:
+            result["mean RTT ms"] = statistics.mean(rtts) / 1000
+        if "retransmits" in end["sum_sent"]:
+            result["retransmits"] = end["sum_sent"]["retransmits"]
+        return result
+
+    for udp in ([False, True] if args.udp_mbps else [False]):
+        for reverse in (False, True):
+            label = "UDP" if udp else "TCP"
+            direction = "download" if reverse else "upload"
+            bench.test(f"iperf3 {label} {direction}", lambda: transfer(reverse, udp))
+
+
+class Benchmark:
+    def __init__(self, args):
+        self.args = args
+        self.stream = sys.stderr if args.json == "-" else sys.stdout
+        info = inventory()
+        capacity = min(info["affinity_cpus"], math.ceil(info["quota_cpus"] or info["affinity_cpus"]))
+        cap = PROFILES[args.profile][3]
+        args.workers = args.workers or min(cap or capacity, capacity)
+        self.report = {
+            "version": VERSION, "started_utc": datetime.now(timezone.utc).isoformat(),
+            "settings": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k != "json"},
+            "system": info, "before": snapshot(), "tests": {}, "notes": [], "errors": {},
+        }
+
+    def show(self, message):
+        print(message, file=self.stream, flush=True)
+
+    def note(self, message):
+        self.report["notes"].append(message)
+        self.show("  " + message)
+
+    def test(self, title, sample):
+        self.show("  " + title)
+        results = []
+        self.report["tests"][title] = {"samples": results}
+        for _ in range(self.args.runs):
+            values = sample()
+            if not values or not all(math.isfinite(x) for x in values.values()):
+                raise ValueError("invalid result")
+            results.append(values)
+        summary = {}
+        for key in dict.fromkeys(k for row in results for k in row):
+            data = [run[key] for run in results if key in run]
+            mean = statistics.mean(data)
+            summary[key] = {"median": statistics.median(data), "min": min(data), "max": max(data),
+                            "cv_pct": statistics.pstdev(data) * 100 / mean if mean else 0}
+        self.report["tests"][title]["summary"] = summary
+        line = "  |  ".join(f"{k} {s['median']:,}" if isinstance(s["median"], int)
+                           else f"{k} {s['median']:,.2f}" for k, s in summary.items())
+        if self.args.runs > 1:
+            first = next(iter(summary.values()))
+            line += f"   (CV {first['cv_pct']:.1f}%)"
+        self.show("    " + line)
+
+    def run(self):
+        start = clock()
+        args = self.args
+        info = self.report["system"]
+        self.show(f"ServerBench {VERSION}  |  {info['os']}  |  {info['kernel']} {info['arch']}")
+        self.show(f"{info['cpu']}  |  affinity {info['affinity_cpus']}  |  CPU quota {info['quota_cpus'] or 'unknown/unlimited'}")
+        limit = f"{info['memory_limit_mib']:,} MiB" if info["memory_limit_mib"] is not None else "unknown/unlimited"
+        self.show(f"RAM {info['ram_mib']:,} MiB host  |  {info['available_mib']:,} MiB available  |  limit {limit}")
+        self.show(f"{args.profile}  |  {args.workers} workers  |  {args.runs} run(s)  |  {args.seconds}s timed samples")
+        if args.runs > 1:
+            self.show("Medians shown. CV measures variation in the first metric on each line.")
+        if "disk" in args.only:
+            self.show(f"Temporary disk file: {args.size_mib} MiB")
+        if args.peer:
+            self.show(f"Network peer: {args.peer} port {args.port}  |  {args.streams} TCP stream(s)")
+        errors = self.report["errors"]
+        try:
+            for name, run in [("cpu", cpu), ("memory", memory), ("scheduler", scheduler),
+                              ("disk", disk), ("sqlite", sqlite), ("network", network)]:
+                if name not in args.only:
+                    continue
+                self.show("\n" + name.upper())
+                try:
+                    if name == "cpu" and limits()["available_mib"] < args.workers * 4 + 16:
+                        raise RuntimeError("insufficient free memory, reduce --workers")
+                    run(self)
+                except Exception as exc:
+                    errors[name] = f"{type(exc).__name__}: {exc}"
+                    self.show("  ERROR " + errors[name])
+        except KeyboardInterrupt:
+            errors["interrupted"] = "run interrupted"
+        self.report["after"] = snapshot()
+        self.report["activity"] = cpu_activity(self.report["before"], self.report["after"])
+        self.report["elapsed_seconds"] = clock() - start
+        activity = "  |  ".join(f"{key} {value}" for key, value in self.report["activity"].items())
+        self.show("\n" + activity)
+        completed = sum("summary" in item for item in self.report["tests"].values())
+        self.show(f"{completed} workloads completed in {clock() - start:.1f}s  |  {len(errors)} error(s)")
+        return 130 if "interrupted" in errors else int(bool(errors))
+
+
+def main():
+    args = arguments()
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    bench = Benchmark(args)
+    if not args.json:
+        return bench.run()
+    if args.json == "-":
+        result = bench.run()
+        print(json.dumps(bench.report, indent=2, allow_nan=False))
+        return result
+    fd = os.open(args.json, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        result = bench.run()
+        json.dump(bench.report, output, indent=2, allow_nan=False)
+        output.write("\n")
+    bench.show("Report: " + args.json)
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except OSError as exc:
+        sys.exit(f"ServerBench: {exc}")

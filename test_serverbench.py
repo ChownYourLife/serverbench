@@ -1,0 +1,79 @@
+"""Run with python3 -m unittest on Linux in a writable, disk-backed checkout."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import serverbench as bench
+
+
+def run_cli(*args):
+    return subprocess.run([sys.executable, "-I", bench.__file__, "--profile", "quick", *args],
+                          capture_output=True, text=True, timeout=90)
+
+
+class ServerBenchTests(unittest.TestCase):
+    def test_percentiles(self):
+        delays = [i / 1e6 for i in range(100, 0, -1)]
+        self.assertEqual(bench.latency(delays), {"p50 us": 50, "p95 us": 95, "p99 us": 99})
+
+    def test_limits_include_ancestors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder)
+            child = parent / "child"
+            child.mkdir()
+            (child / "cpu.max").write_text("max 100000")
+            (parent / "cpu.max").write_text("125000 100000")
+            (parent / "memory.max").write_text(str(256 * bench.MIB))
+            (parent / "memory.current").write_text(str(220 * bench.MIB))
+            (parent / "memory.stat").write_text("inactive_file " + str(16 * bench.MIB))
+            with patch.object(bench, "cgroup_dirs", return_value=[child, parent]):
+                info = bench.limits()
+            self.assertEqual(info["quota_cpus"], 1.25)
+            self.assertEqual(info["memory_limit_mib"], 256)
+            self.assertLessEqual(info["available_mib"], 52)
+
+    def test_invalid_args(self):
+        for args in [("--runs", "0"), ("--size-mib", "1"), ("--only", "invalid"),
+                     ("--udp-mbps", "10"), ("--only", "cpu", "--peer", "example.org")]:
+            self.assertEqual(run_cli(*args).returncode, 2)
+
+    def test_report_and_cleanup(self):
+        with tempfile.TemporaryDirectory(dir=".") as folder:
+            path = Path(folder)
+            keep = path / "data"
+            keep.write_bytes(b"untouched")
+            report = path / "run.json"
+            result = run_cli("--only", "disk,sqlite", "--disk-dir", folder, "--size-mib", "16",
+                             "--json", str(report))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            data = json.loads(report.read_text())
+            self.assertIn("direct_requested", data["storage"])
+            self.assertIn("sqlite", data["storage"])
+            self.assertGreaterEqual(len(data["tests"]), 7)
+            for test in data["tests"].values():
+                self.assertEqual(len(test["samples"]), 1)
+                for key, value in test["samples"][0].items():
+                    self.assertEqual(test["summary"][key]["median"], value)
+            self.assertEqual(report.stat().st_mode & 0o077, 0)
+            self.assertNotEqual(run_cli("--json", str(keep)).returncode, 0)
+            self.assertEqual(keep.read_bytes(), b"untouched")
+            self.assertEqual(set(path.iterdir()), {keep, report})
+
+    def test_failure_retains_other_results(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = run_cli("--only", "disk,network", "--disk-dir", os.path.join(folder, "absent"),
+                             "--json", "-")
+        self.assertEqual(result.returncode, 1)
+        data = json.loads(result.stdout)
+        self.assertIn("disk", data["errors"])
+        self.assertGreater(data["tests"]["TCP loopback / bulk"]["summary"]["Gbit/s"]["median"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
