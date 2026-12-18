@@ -1,23 +1,32 @@
 # ServerBench
 
-Run CPU, memory, scheduler, disk, SQLite and network benchmarks on Linux with one Python file. No root privileges or pip packages required.
+Benchmark CPU, memory, scheduling, disk, SQLite and networking on Linux. No root privileges or pip packages required.
 
 ## Quick start
 
-Run this from a writable, disk-backed directory on an idle server with **Python 3.8+** and working HTTPS certificates. The command downloads and runs [this exact version of the script](https://raw.githubusercontent.com/ChownYourLife/serverbench/a250d820b99038c6b15921551593b8f5eda796a4/serverbench.py).
+Run the quick profile from a writable, disk-backed directory on an idle server.
 
 ```sh
-python3 -Ic 'from urllib.request import urlopen;exec(urlopen("https://raw.githubusercontent.com/ChownYourLife/serverbench/a250d820b99038c6b15921551593b8f5eda796a4/serverbench.py",timeout=30).read())' --profile quick
+curl -fsSL https://chownyourlife.github.io/serverbench/ | bash
 ```
 
-Change `quick` to `standard` for repeated measurements or `full` for a longer run. Append `--json run.json` to save a report. **The benchmarks generate real CPU load and disk writes.** Choose a maintenance window for production hosts.
+For repeated measurements or a longer run with a JSON report, pass the profile after `bash -s`.
+
+```sh
+curl -fsSL https://chownyourlife.github.io/serverbench/ | bash -s standard
+curl -fsSL https://chownyourlife.github.io/serverbench/ | bash -s full --json run.json
+```
+
+The [Bash launcher](docs/serverbench.sh) needs curl, sha256sum and Python 3.8+. It downloads the [pinned benchmark](https://raw.githubusercontent.com/ChownYourLife/serverbench/a250d820b99038c6b15921551593b8f5eda796a4/serverbench.py), checks its SHA-256 digest and removes the temporary download on exit. The launcher URL tracks the current release. To inspect the pinned code first, use the download instructions below.
+
+**The benchmarks generate real CPU load and disk writes.** Choose a maintenance window for production hosts.
 
 ### Profiles
 
 | Profile | Runs per workload | Timed sample | Disk file | Automatic worker limit |
 | --- | ---: | ---: | ---: | ---: |
-| `quick` | 1 | 1 s | 64 MiB | 2 |
-| `standard` (default) | 3 | 3 s | 256 MiB | 8 |
+| `quick` (Bash default) | 1 | 1 s | 64 MiB | 2 |
+| `standard` (Python default) | 3 | 3 s | 256 MiB | 8 |
 | `full` | 5 | 10 s | 1 GiB | All available |
 
 Automatic CPU workers respect process affinity and round a visible fractional cgroup CPU quota up to the next whole worker. Memory tests can use fewer workers on small machines. The script runs both single-threaded and parallel tests when multiple workers are available.

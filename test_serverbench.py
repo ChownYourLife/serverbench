@@ -18,6 +18,29 @@ def run_cli(*args):
 
 
 class ServerBenchTests(unittest.TestCase):
+    def test_bash_launcher(self):
+        root = Path(__file__).resolve().parent
+        launcher = (root / "docs/serverbench.sh").read_text()
+        with tempfile.TemporaryDirectory() as folder:
+            curl = Path(folder) / "curl"
+            curl.write_text('#!/bin/bash\ncp "$PAYLOAD" "${!#}"\n')
+            curl.chmod(0o700)
+            env = dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"], TMPDIR=folder,
+                       PAYLOAD=str(root / "serverbench.py"))
+            for args, profile in [([], "quick"), (["full"], "full")]:
+                result = subprocess.run(
+                    ["bash", "-s", "--", *args, "--only", "scheduler", "--seconds", "1",
+                     "--runs", "1", "--json", "-"],
+                    input=launcher, text=True, capture_output=True, env=env, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["settings"]["profile"], profile)
+            env["PAYLOAD"] = str(curl)
+            result = subprocess.run(["bash"], input=launcher, text=True, capture_output=True,
+                                    env=env, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("checksum mismatch", result.stderr)
+            self.assertEqual(list(Path(folder).iterdir()), [curl])
+
     def test_percentiles(self):
         delays = [i / 1e6 for i in range(100, 0, -1)]
         self.assertEqual(bench.latency(delays), {"p50 us": 50, "p95 us": 95, "p99 us": 99})
